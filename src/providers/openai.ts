@@ -1,0 +1,308 @@
+import type {
+  ChatMessage,
+  ProviderAdapter,
+  SearchPart,
+  TextPart,
+  ToolCallPart,
+} from "../types.ts";
+import { isAbortError, joinUrl } from "../util.ts";
+import { networkError, parseToolArguments, readSse, responseError } from "./common.ts";
+
+interface OpenAiTextPart {
+  type: "text";
+  text: string;
+}
+
+interface OpenAiImagePart {
+  type: "image_url";
+  image_url: { url: string };
+}
+
+interface OpenAiToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+
+interface OpenAiMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null | Array<OpenAiTextPart | OpenAiImagePart>;
+  tool_calls?: OpenAiToolCall[];
+  tool_call_id?: string;
+}
+
+async function toOpenAiMessages(
+  system: string,
+  messages: ChatMessage[],
+  loadImage: (mediaId: string) => Promise<{ data: string; mime: string }>,
+): Promise<OpenAiMessage[]> {
+  const output: OpenAiMessage[] = [{ role: "system", content: system }];
+  for (const message of messages) {
+    if (message.role === "user") {
+      const texts: string[] = [];
+      const images: OpenAiImagePart[] = [];
+      for (const part of message.parts) {
+        if (part.type === "text") {
+          texts.push(part.text);
+        } else if (part.type === "image") {
+          const image = await loadImage(part.mediaId);
+          images.push({
+            type: "image_url",
+            image_url: { url: `data:${image.mime};base64,${image.data}` },
+          });
+        }
+      }
+      const text = texts.join("\n\n").trim();
+      if (images.length > 0) {
+        const content: Array<OpenAiTextPart | OpenAiImagePart> = [];
+        if (text) content.push({ type: "text", text });
+        content.push(...images);
+        output.push({ role: "user", content });
+      } else if (text) {
+        output.push({ role: "user", content: text });
+      }
+      continue;
+    }
+    if (message.role === "assistant") {
+      const texts: string[] = [];
+      const toolCalls: OpenAiToolCall[] = [];
+      for (const part of message.parts) {
+        if (part.type === "text") texts.push(part.text);
+        if (part.type === "tool_call") {
+          toolCalls.push({
+            id: part.id,
+            type: "function",
+            function: {
+              name: part.name,
+              arguments: JSON.stringify(part.args ?? {}),
+            },
+          });
+        }
+      }
+      if (texts.length === 0 && toolCalls.length === 0) continue;
+      const entry: OpenAiMessage = {
+        role: "assistant",
+        content: texts.join("\n\n").trim() || null,
+      };
+      if (toolCalls.length > 0) entry.tool_calls = toolCalls;
+      output.push(entry);
+      continue;
+    }
+    if (message.role === "tool") {
+      const imageParts: OpenAiImagePart[] = [];
+      const imageLabels: string[] = [];
+      for (const part of message.parts) {
+        if (part.type !== "tool_result") continue;
+        output.push({
+          role: "tool",
+          tool_call_id: part.id,
+          content: part.content || (part.isError ? "Tool failed." : "(empty result)"),
+        });
+        if (part.images) {
+          for (const image of part.images) {
+            const loaded = await loadImage(image.mediaId);
+            imageParts.push({
+              type: "image_url",
+              image_url: { url: `data:${loaded.mime};base64,${loaded.data}` },
+            });
+            imageLabels.push(`${part.name} (${part.summary ?? "image"})`);
+          }
+        }
+      }
+      if (imageParts.length > 0) {
+        output.push({
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `Image content returned by tool${imageLabels.length === 1 ? "" : "s"}: ${imageLabels.join(", ")}.`,
+            },
+            ...imageParts,
+          ],
+        });
+      }
+    }
+  }
+  return output;
+}
+
+async function buildBody(request: Parameters<ProviderAdapter>[0], includeUsage: boolean): Promise<Record<string, unknown>> {
+  const body: Record<string, unknown> = {
+    model: request.model,
+    messages: await toOpenAiMessages(request.system, request.messages, request.loadImage),
+    stream: true,
+  };
+  if (request.tools.length > 0) {
+    body.tools = request.tools.map((tool) => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      },
+    }));
+    body.tool_choice = "auto";
+  }
+  if (includeUsage) body.stream_options = { include_usage: true };
+  return body;
+}
+
+export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(request) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  if (request.provider.apiKey) headers.Authorization = `Bearer ${request.provider.apiKey}`;
+  if (/openrouter\.ai/i.test(request.provider.baseUrl)) {
+    headers["HTTP-Referer"] = "https://github.com/windclaw/windclaw";
+    headers["X-Title"] = "Windclaw";
+  }
+  const endpoint = joinUrl(request.provider.baseUrl, "chat/completions");
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5 * 60_000)]);
+  const send = async (includeUsage: boolean): Promise<Response> => {
+    try {
+      return await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(await buildBody(request, includeUsage)),
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw networkError(error, request.provider);
+    }
+  };
+
+  let response = await send(true);
+  if (response.status === 400) {
+    const bodyText = await response.clone().text().catch(() => "");
+    if (/stream_options|include_usage|unknown (field|parameter)/i.test(bodyText)) {
+      response = await send(false);
+    }
+  }
+  if (!response.ok) throw await responseError(response, request.provider.name);
+  if (!response.body) throw new Error(`${request.provider.name} returned an empty stream.`);
+
+  const textParts: string[] = [];
+  const toolCalls = new Map<number, { id: string; name: string; args: string }>();
+  let usage: { input?: number; output?: number } | undefined;
+  let finishReason = "";
+  let gotData = false;
+
+  try {
+    for await (const message of readSse(response.body)) {
+      if (!message.data) continue;
+      if (message.data === "[DONE]") break;
+      let chunk: Record<string, unknown>;
+      try {
+        chunk = JSON.parse(message.data) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const error = chunk.error;
+      if (error) {
+        const detail =
+          typeof error === "object" && error !== null && "message" in error
+            ? String((error as { message?: unknown }).message)
+            : String(error);
+        throw new Error(`${request.provider.name}: ${detail}`);
+      }
+      gotData = true;
+      const rawUsage = chunk.usage as
+        | { prompt_tokens?: number; completion_tokens?: number }
+        | undefined;
+      if (rawUsage) {
+        usage = {};
+        if (typeof rawUsage.prompt_tokens === "number") usage.input = rawUsage.prompt_tokens;
+        if (typeof rawUsage.completion_tokens === "number") usage.output = rawUsage.completion_tokens;
+        yield { type: "usage", usage };
+      }
+      const choices = chunk.choices as
+        | Array<{
+            delta?: {
+              content?: unknown;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+            finish_reason?: string | null;
+          }>
+        | undefined;
+      const choice = choices?.[0];
+      if (!choice) continue;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice.delta;
+      if (!delta) continue;
+      if (typeof delta.content === "string" && delta.content) {
+        textParts.push(delta.content);
+        yield { type: "text", text: delta.content };
+      } else if (Array.isArray(delta.content)) {
+        for (const piece of delta.content) {
+          if (
+            piece &&
+            typeof piece === "object" &&
+            (piece as { type?: string }).type === "text" &&
+            typeof (piece as { text?: unknown }).text === "string"
+          ) {
+            const text = (piece as { text: string }).text;
+            textParts.push(text);
+            yield { type: "text", text };
+          }
+        }
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const call of delta.tool_calls) {
+          const index = typeof call.index === "number" ? call.index : 0;
+          const existing = toolCalls.get(index) ?? { id: "", name: "", args: "" };
+          if (typeof call.id === "string" && call.id) existing.id = call.id;
+          if (typeof call.function?.name === "string" && call.function.name) {
+            existing.name += call.function.name;
+          }
+          if (typeof call.function?.arguments === "string") {
+            existing.args += call.function.arguments;
+          }
+          toolCalls.set(index, existing);
+        }
+      }
+    }
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (error instanceof Error && error.message.startsWith(request.provider.name)) throw error;
+    throw networkError(error, request.provider);
+  }
+
+  if (!gotData) {
+    throw new Error(`${request.provider.name} returned an empty response.`);
+  }
+
+  const parts: Array<TextPart | ToolCallPart | SearchPart> = [];
+  const text = textParts.join("").trim();
+  if (text) parts.push({ type: "text", text });
+
+  for (const [index, call] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+    if (!call.name) continue;
+    const parsed = parseToolArguments(call.args);
+    if (parsed.error) parsed.args.__parse_error = parsed.error;
+    const callPart: ToolCallPart = {
+      type: "tool_call",
+      id: call.id || `call_${Date.now()}_${index}`,
+      name: call.name,
+      args: parsed.args,
+    };
+    parts.push(callPart);
+    yield { type: "tool_call", call: callPart };
+  }
+
+  if (finishReason === "length") {
+    yield {
+      type: "notice",
+      message: "The model stopped because it reached its output limit.",
+    };
+  }
+  if (parts.length === 0) {
+    yield { type: "notice", message: "The model returned no text or tool calls." };
+  }
+  return { parts, usage };
+};

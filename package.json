@@ -1,0 +1,39 @@
+{
+  "name": "windclaw",
+  "version": "0.1.0",
+  "description": "A local-first AI agent with a light web chat UI, multi-provider support, file tools, web search, and shell completions.",
+  "type": "module",
+  "bin": {
+    "windclaw": "bin/windclaw.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "public",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node src/cli.ts",
+    "dev": "node --watch src/cli.ts serve --no-open",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/completions.test.ts tests/config.test.ts tests/providers.test.ts tests/server.test.ts tests/tools.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "chat",
+    "openai",
+    "anthropic",
+    "gemini",
+    "cli"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  }
+}
