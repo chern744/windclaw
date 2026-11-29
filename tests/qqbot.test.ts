@@ -146,13 +146,13 @@ test("botAddressed trusts mentions[].is_you, not content markers", () => {
   assert.equal(botAddressed({ content: "hi" }), false);
 });
 
-test("senderLabel puts the QQ name in front of the openid", () => {
-  assert.equal(senderLabel("ID123", "小明"), "[from QQ 小明 (ID123)]");
-  // No name from QQ: the openid alone, as before.
-  assert.equal(senderLabel("ID123", ""), "[from QQ ID123]");
+test("senderLabel shows the alias and the QQ name", () => {
+  assert.equal(senderLabel("user 1", "小明"), "[from QQ user 1 (小明)]");
+  // No name from QQ: the alias alone.
+  assert.equal(senderLabel("user 1", ""), "[from QQ user 1]");
   assert.equal(senderLabel("", "小明"), "");
   // Brackets and line breaks in a nickname must not break the attribution marker.
-  assert.equal(senderLabel("ID123", "[小]\n明  (猫)"), "[from QQ 小 明 (猫) (ID123)]");
+  assert.equal(senderLabel("user 1", "[小]\n明  (猫)"), "[from QQ user 1 (小 明 (猫))]");
 });
 
 test("chunkReply splits long text on paragraph boundaries", () => {
@@ -370,7 +370,7 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
     assert.ok(session.messages.length >= 2);
 
     // The provider saw the stripped user text with the sender identity.
-    assert.match(JSON.stringify(providerRequests[0]), /\[from QQ someone\] hello there/);
+    assert.match(JSON.stringify(providerRequests[0]), /\[from QQ user 1\] hello there/);
 
     // A second message continues the same session (previous context).
     const before = session.messages.length;
@@ -438,7 +438,7 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
       .filter((part) => part.type === "text")
       .map((part) => (part as { text: string }).text)
       .join(" ");
-    assert.match(quotedText, /\[Quoted message\]\n\[from QQ someone\] here is a picture\n\[Quoted message ends\]/);
+    assert.match(quotedText, /\[Quoted message\]\n\[from QQ user 1\] here is a picture\n\[Quoted message ends\]/);
 
     // QQ's actual quote shape: the quote (text + its image) rides inside
     // msg_elements and no message_reference is sent.
@@ -505,16 +505,25 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
     assert.equal(historyTurn!.qqSender, "bob");
     assert.equal(historyTurn!.qqSenderName, "Bob");
     // The in-group nickname wins over the QQ nickname and loses its brackets.
+    // Participants are numbered in order of first appearance: the earlier
+    // turns were all "someone", so carol and bob follow.
     assert.match(
       historyText,
-      /\[History messages\]\n\[from QQ 小红 \(carol\)\] dinner at eight\n\[from QQ Bob \(bob\)\] count me in\n\[History messages end\]/,
+      /\[History messages\]\n\[from QQ user 2 \(小红\)\] dinner at eight\n\[from QQ user 3 \(Bob\)\] count me in\n\[History messages end\]/,
     );
     assert.match(
       historyText,
-      /\[Quoted message\]\n\[from QQ 小红 \(carol\)\] dinner at eight\n\[Quoted message ends\]/,
+      /\[Quoted message\]\n\[from QQ user 2 \(小红\)\] dinner at eight\n\[Quoted message ends\]/,
       "the quote is attributed from the buffered message",
     );
-    assert.match(historyText, /\[from QQ Bob \(bob\)\] was that eight sharp\?/);
+    assert.match(historyText, /\[from QQ user 3 \(Bob\)\] was that eight sharp\?/);
+    // The numbering is kept on the session, and no openid reaches the model.
+    assert.deepEqual(current.sessions.get(sessionId!)!.qqUsers, ["someone", "carol", "bob"]);
+    assert.doesNotMatch(
+      JSON.stringify(providerRequests),
+      /\b(carol|bob|someone)\b/,
+      "openids must not be sent to the provider",
+    );
     assert.match(JSON.stringify(providerRequests.at(-1)), /\[History messages\]/);
     assert.equal(current.history.get("g:chat1")?.length ?? 0, 0, "the buffer is consumed by the mention");
 
@@ -548,6 +557,9 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
       "the @bot quote is recorded",
     );
     assert.match(JSON.stringify(providerRequests.at(-1)), /what about this\?/);
+    // Aliases carry over between turns: bob was numbered 3 above and keeps it
+    // after the session was saved and re-read.
+    assert.match(JSON.stringify(providerRequests.at(-1)), /\[from QQ user 3\] what about this\?/);
     assert.equal(current.history.get("g:chat1")?.length ?? 0, 0, "the mention consumed the buffered quote");
   } finally {
     stopAllElevations();

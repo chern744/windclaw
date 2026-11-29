@@ -858,25 +858,42 @@ function recordHistory(current: QqBotState, key: string, entry: HistoryEntry): n
   return list.length;
 }
 
-function historyLine(entry: HistoryEntry): string {
-  const sender = senderLabel(entry.sender, entry.name);
+function historyLine(entry: HistoryEntry, alias: string): string {
+  const sender = senderLabel(alias, entry.name);
   const body = entry.text || (entry.images.length > 0 ? "(image)" : "");
   return `${sender ? `${sender} ` : ""}${truncate(body, 800)}`;
 }
 
 /**
- * `[from QQ name (openid)]`, or the openid alone when QQ sent no name.
- * Brackets and line breaks are stripped from the name so it cannot break the
- * marker our history/quote parsing relies on.
+ * `[from QQ user 1 (name)]`, or the alias alone when QQ sent no name. The
+ * openid is never shown to the agent: it is a long opaque string that only
+ * costs context. Brackets and line breaks are stripped from the name so it
+ * cannot break the marker our history/quote parsing relies on.
  */
-export function senderLabel(openid: string, name = ""): string {
-  if (!openid) return "";
+export function senderLabel(alias: string, name = ""): string {
+  if (!alias) return "";
   const clean = Array.from(
     name.replace(/[[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim(),
   )
     .slice(0, 64)
     .join("");
-  return clean ? `[from QQ ${clean} (${openid})]` : `[from QQ ${openid}]`;
+  return clean ? `[from QQ ${alias} (${clean})]` : `[from QQ ${alias}]`;
+}
+
+/**
+ * The agent-facing alias for a QQ sender: `user 1`, `user 2`, … Participants
+ * are numbered per conversation in order of first appearance — earlier
+ * messages first, so the numbering follows who spoke when — and the order is
+ * kept on the session, so an alias stays the same across turns and restarts.
+ */
+function userAlias(session: StoredSession, openid: string): string {
+  if (!openid) return "";
+  const users = (session.qqUsers ??= []);
+  for (const message of session.messages) {
+    if (message.qqSender && !users.includes(message.qqSender)) users.push(message.qqSender);
+  }
+  if (!users.includes(openid)) users.push(openid);
+  return `user ${users.indexOf(openid) + 1}`;
 }
 
 const HISTORY_BLOCK = /^\[History messages\][\s\S]*?\[History messages end\]\s*/;
@@ -905,7 +922,11 @@ function plainText(text: string): string {
   return value;
 }
 
-/** The openid inside an attribution marker: parenthesised when a name precedes it. */
+/**
+ * The openid inside an attribution marker: parenthesised when a name precedes
+ * it. Only messages stored before senders were recorded need this; later ones
+ * carry the openid in `qqSender` and show the agent an alias instead.
+ */
 function senderFromText(text: string): string {
   const stripped = text.replace(HISTORY_BLOCK, "").replace(QUOTE_BLOCK, "").trim();
   const match = ATTRIBUTION.exec(stripped);
@@ -1096,6 +1117,8 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   // everything said since the previous mention is attached to the turn.
   const historyEntries = current.history.get(chat.key) ?? [];
   current.history.delete(chat.key);
+  // Number the people in that history first, so aliases follow who spoke first.
+  for (const entry of historyEntries) userAlias(session, entry.sender);
 
   // Inbound images: the message's own attachments plus any images QQ embedded
   // in the quoted elements.
@@ -1163,13 +1186,15 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   }
 
   const quoteBody = quotedText ? truncate(quotedText, 4_000) : "";
-  const quotedFrom = senderLabel(quotedSender, quotedSenderName);
+  const quotedFrom = senderLabel(userAlias(session, quotedSender), quotedSenderName);
   const quotedBlock = quoteBody
     ? `[Quoted message]\n${quotedFrom ? `${quotedFrom} ` : ""}${quoteBody}\n[Quoted message ends]\n`
     : "";
   const historyBlock =
     historyEntries.length > 0
-      ? `[History messages]\n${historyEntries.map(historyLine).join("\n")}\n[History messages end]\n`
+      ? `[History messages]\n${historyEntries
+          .map((entry) => historyLine(entry, userAlias(session, entry.sender)))
+          .join("\n")}\n[History messages end]\n`
       : "";
   current.log(
     `turn context: history=${historyEntries.length} quote=${quoteBody ? (quotedSender ? "attributed" : "unattributed") : "none"}`,
@@ -1177,9 +1202,9 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
 
   // Record the QQ message as the user turn, mirroring the web server, so the
   // session history carries the full conversation for later requests. The
-  // sender's QQ name and openid ride along so the agent knows who it is
-  // talking to.
-  const senderTag = senderLabel(chat.sender, chat.senderName);
+  // sender's alias and QQ name ride along so the agent knows who it is
+  // talking to; the openid itself stays in the message metadata.
+  const senderTag = senderLabel(userAlias(session, chat.sender), chat.senderName);
   const textWithNotes = `${historyBlock}${quotedBlock}${senderTag ? `${senderTag} ` : ""}${text}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`;
   session.messages.push({
     id: randomId(8),

@@ -182,6 +182,11 @@ export interface StoredSession {
   agentSettings?: SessionAgentSettings;
   /** Rolling summary used to fit long conversations into the model's context window. */
   compaction?: CompactionInfo;
+  /**
+   * QQ senders in order of first appearance; the index gives the `user N`
+   * alias the agent sees in place of the openid.
+   */
+  qqUsers?: string[];
   messages: ChatMessage[];
 }
 
