@@ -48,6 +48,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
         vision: false,
         nativeSearch: true,
         maxTokens: 1,
+        thinkingBudgetTokens: 999_999,
       },
       { id: "my-provider", name: "Duplicate" },
       {
@@ -61,6 +62,10 @@ test("normalizeConfig repairs providers and clamps settings", () => {
     defaultModel: "  model-x  ",
     search: { backend: "bogus", maxResults: 99, apiKey: " search-key ", baseUrl: " https://s.test/ " },
     allowWrite: false,
+    allowShell: false,
+    allowBrowser: false,
+    browserHeadless: true,
+    shellTimeoutSeconds: 99_999,
     maxSteps: 500,
     systemPromptExtra: "  Be terse.  ",
     workspace: "  relative/project  ",
@@ -80,6 +85,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
   assert.equal(first.vision, false);
   assert.equal(first.nativeSearch, true);
   assert.equal(first.maxTokens, 256);
+  assert.equal(first.thinkingBudgetTokens, 131072);
 
   const claude = config.providers[1]!;
   assert.equal(claude.id, "claude");
@@ -93,6 +99,10 @@ test("normalizeConfig repairs providers and clamps settings", () => {
   assert.equal(config.search.apiKey, "search-key");
   assert.equal(config.search.baseUrl, "https://s.test");
   assert.equal(config.allowWrite, false);
+  assert.equal(config.allowShell, false);
+  assert.equal(config.allowBrowser, false);
+  assert.equal(config.browserHeadless, true);
+  assert.equal(config.shellTimeoutSeconds, 3600);
   assert.equal(config.maxSteps, 40);
   assert.equal(config.systemPromptExtra, "Be terse.");
   assert.equal(config.workspace, path.resolve("relative/project"));
@@ -104,6 +114,10 @@ test("normalizeConfig falls back to safe defaults", () => {
     providers: [],
     search: { backend: "duckduckgo", maxResults: 5 },
     allowWrite: true,
+    allowShell: true,
+    allowBrowser: true,
+    browserHeadless: false,
+    shellTimeoutSeconds: 600,
     maxSteps: 10,
   });
 });
@@ -121,6 +135,7 @@ test("summarizeConfig masks keys and never returns raw secrets", () => {
       },
     ],
     search: { backend: "tavily", apiKey: "tvly-secret-1234", maxResults: 4 },
+    shellTimeoutSeconds: 300,
     maxSteps: 3,
   });
   const summary = summarizeConfig(config);
@@ -132,6 +147,7 @@ test("summarizeConfig masks keys and never returns raw secrets", () => {
   assert.equal(summary.providers[0]?.keyHint, "…oken");
   assert.equal(summary.search.hasKey, true);
   assert.equal(summary.search.keyHint, "…1234");
+  assert.equal(summary.shellTimeoutSeconds, 300);
   assert.equal(summary.maxSteps, 3);
 });
 
@@ -195,6 +211,10 @@ test("saveConfig and loadConfig round-trip, and env providers fill an empty conf
           defaultProvider: "mock",
           defaultModel: "mock-chat",
           allowWrite: false,
+          allowShell: false,
+          allowBrowser: false,
+          browserHeadless: true,
+          shellTimeoutSeconds: 1200,
           workspace: home,
         }),
       );
@@ -206,6 +226,10 @@ test("saveConfig and loadConfig round-trip, and env providers fill an empty conf
       assert.equal(loaded.providers[0]?.apiKey, "sk-store");
       assert.equal(loaded.defaultProvider, "mock");
       assert.equal(loaded.allowWrite, false);
+      assert.equal(loaded.allowShell, false);
+      assert.equal(loaded.allowBrowser, false);
+      assert.equal(loaded.browserHeadless, true);
+      assert.equal(loaded.shellTimeoutSeconds, 1200);
       assert.equal(loaded.workspace, path.resolve(home));
 
       // A non-empty provider list must not be replaced by environment discovery.

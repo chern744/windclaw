@@ -159,20 +159,22 @@ Usage:
   windclaw help                       Show this help
 
 Options:
-  -w, --workspace <dir>   Workspace the agent may read and edit
+  -w, --workspace <dir>   Default folder for new chats
                           (default: the last folder chosen in the web UI, else cwd)
       --port <port>       Web server port (default: ${DEFAULT_PORT})
       --host <host>       Host to bind (default: 127.0.0.1)
       --no-open           Do not open the browser
-      --read-only         Disable file write and edit tools for this run
+      --read-only         Disable file write, edit, and shell tools for this run
       --plain             Plain output (providers)
       --path              Print only the config path (config)
   -h, --help              Show help
   -v, --version           Show version
 
 Workspace:
-  You can change the workspace at any time from Settings → Agent in the web UI.
-  It is remembered for future runs; --workspace overrides it for one run.
+  Each conversation keeps its own folder, so separate chats do not share files.
+  New chats start in the default workspace. Change a chat's folder from the
+  folder button in the sidebar; change the default in Settings → Agent.
+  --workspace overrides the default for one run.
 
 Configuration:
   ${configPath()}
@@ -214,6 +216,10 @@ function describeKey(provider: ProviderConfig): string {
     providers: [provider],
     search: { backend: "none" },
     allowWrite: true,
+    allowShell: true,
+    allowBrowser: true,
+    browserHeadless: false,
+    shellTimeoutSeconds: 600,
     maxSteps: 1,
   }).providers[0];
   if (!summary?.hasKey) return "no key";
@@ -302,7 +308,7 @@ function commandConfig(config: AppConfig): void {
   const summary = summarizeConfig(config);
   console.log(`Config      ${configPath()}`);
   console.log(`Home        ${windclawHome()}`);
-  console.log(`Workspace   ${config.workspace ?? "(not set; serve uses the current directory)"}`);
+  console.log(`Workspace   ${config.workspace ?? "(not set; serve uses the current directory)"} (default for new chats)`);
   console.log(`Providers   ${summary.providers.length} configured`);
   for (const provider of summary.providers) {
     const key =
@@ -320,7 +326,8 @@ function commandConfig(config: AppConfig): void {
     `Search      ${search?.label ?? config.search.backend} · ${config.search.maxResults ?? 5} results${summary.search.hasKey ? " · key saved" : ""}`,
   );
   console.log(`Writes      ${config.allowWrite ? "enabled" : "disabled"}`);
-  console.log(`Max steps   ${config.maxSteps}`);
+  console.log(`Shell       ${config.allowShell ? "enabled" : "disabled"}`);
+  console.log(`Shell time  ${config.shellTimeoutSeconds ?? 600}s default`);
   if (!fs.existsSync(configPath())) {
     console.log("");
     console.log(dim("The config file does not exist yet; it is written when you save settings."));
@@ -399,7 +406,7 @@ async function commandServe(args: CliArgs): Promise<number> {
   console.log("");
   console.log(`  ${bold("Windclaw")} ${dim(version())}`);
   console.log(`  Web chat   ${bold(running.url)}`);
-  console.log(`  Workspace  ${workspace}`);
+  console.log(`  Workspace  ${workspace} (default for new chats)`);
   console.log(`  Config     ${configPath()}`);
   if (summary.providers.length === 0) {
     console.log("  Providers  none yet — add one in Settings in the web UI");
@@ -410,9 +417,18 @@ async function commandServe(args: CliArgs): Promise<number> {
         .join(", ")}`,
     );
   }
-  console.log(
-    `  Tools      ${args.readOnly ? "read-only (write/edit disabled)" : config.allowWrite ? "read, write, edit, ls, grep, web search" : "read, ls, grep, web search"}`,
-  );
+  const enabledTools = args.readOnly
+    ? "read, ls, grep (writes and shell disabled)"
+    : [
+        config.allowWrite ? "read, write, edit" : "read",
+        "ls",
+        "grep",
+        config.allowShell ? "shell" : "",
+        config.search.backend !== "none" ? "web search" : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+  console.log(`  Tools      ${enabledTools}`);
   if (args.host === "0.0.0.0" || args.host === "::") {
     console.log("");
     console.log("  Warning: listening on all interfaces. Anyone who can reach this port can use the agent.");

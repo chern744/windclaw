@@ -4,6 +4,7 @@ import { randomId } from "./util.ts";
 import type {
   ChatMessage,
   ImageRef,
+  SessionAgentSettings,
   SessionMeta,
   StoredSession,
 } from "./types.ts";
@@ -129,9 +130,37 @@ export function toSessionMeta(session: StoredSession): SessionMeta {
   };
   if (session.providerId) meta.providerId = session.providerId;
   if (session.model) meta.model = session.model;
+  if (session.workspace) meta.workspace = session.workspace;
+  if (session.agentSettings) meta.agentSettings = normalizeAgentSettings(session.agentSettings);
   const preview = previewOf(last);
   if (preview) meta.preview = preview;
   return meta;
+}
+
+/** Clamp a session's agent settings into a well-formed, complete object. */
+export function normalizeAgentSettings(raw: {
+  allowWrite?: unknown;
+  allowShell?: unknown;
+  allowBrowser?: unknown;
+  shellTimeoutSeconds?: unknown;
+  systemIdentity?: unknown;
+  systemPromptExtra?: unknown;
+}): SessionAgentSettings {
+  const timeout =
+    typeof raw.shellTimeoutSeconds === "number" && Number.isFinite(raw.shellTimeoutSeconds)
+      ? Math.round(Math.min(3600, Math.max(10, raw.shellTimeoutSeconds)))
+      : 600;
+  const settings: SessionAgentSettings = {
+    allowWrite: raw.allowWrite !== false,
+    allowShell: raw.allowShell !== false,
+    allowBrowser: raw.allowBrowser !== false,
+    shellTimeoutSeconds: timeout,
+  };
+  const identity = typeof raw.systemIdentity === "string" ? raw.systemIdentity.trim() : "";
+  if (identity) settings.systemIdentity = identity.slice(0, 2_000);
+  const extra = typeof raw.systemPromptExtra === "string" ? raw.systemPromptExtra.trim() : "";
+  if (extra) settings.systemPromptExtra = extra.slice(0, 8_000);
+  return settings;
 }
 
 function isStoredSession(value: unknown): value is StoredSession {
@@ -155,7 +184,7 @@ export class SessionStore {
     fs.mkdirSync(this.dir, { recursive: true });
   }
 
-  create(providerId?: string, model?: string): StoredSession {
+  create(providerId?: string, model?: string, workspace?: string): StoredSession {
     const now = Date.now();
     const session: StoredSession = {
       id: randomId(8),
@@ -166,6 +195,7 @@ export class SessionStore {
     };
     if (providerId) session.providerId = providerId;
     if (model) session.model = model;
+    if (workspace) session.workspace = workspace;
     return session;
   }
 

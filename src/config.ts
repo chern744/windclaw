@@ -7,6 +7,7 @@ import type {
   ModelInfo,
   ProviderConfig,
   ProviderKind,
+  QqBotConfig,
   SearchBackend,
   SearchConfig,
 } from "./types.ts";
@@ -41,6 +42,7 @@ export interface ProviderSummary {
   vision: boolean;
   nativeSearch: boolean;
   maxTokens?: number;
+  thinkingBudgetTokens?: number;
   models: ModelInfo[];
 }
 
@@ -58,8 +60,20 @@ export interface ConfigSummary {
   defaultModel?: string;
   search: SearchSummary;
   allowWrite: boolean;
+  allowShell: boolean;
+  allowBrowser: boolean;
+  browserHeadless: boolean;
+  shellTimeoutSeconds: number;
   maxSteps: number;
   systemPromptExtra?: string;
+  systemIdentity?: string;
+  qqbot?: {
+    appId: string;
+    hasSecret: boolean;
+    secretHint?: string;
+    owner?: string;
+    enabled: boolean;
+  };
 }
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
@@ -256,12 +270,22 @@ export function defaultConfig(): AppConfig {
     providers: [],
     search: { backend: "duckduckgo", maxResults: 5 },
     allowWrite: true,
+    allowShell: true,
+    allowBrowser: true,
+    browserHeadless: false,
+    shellTimeoutSeconds: 600,
     maxSteps: 10,
   };
 }
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function normalizeModels(value: unknown): ModelInfo[] {
@@ -325,6 +349,12 @@ export function normalizeProvider(raw: unknown, index: number): ProviderConfig |
   if (typeof record.maxTokens === "number" && Number.isFinite(record.maxTokens)) {
     provider.maxTokens = Math.round(clamp(record.maxTokens, 256, 131_072));
   }
+  if (
+    typeof record.thinkingBudgetTokens === "number" &&
+    Number.isFinite(record.thinkingBudgetTokens)
+  ) {
+    provider.thinkingBudgetTokens = Math.round(clamp(record.thinkingBudgetTokens, 0, 131_072));
+  }
   return provider;
 }
 
@@ -363,6 +393,13 @@ export function normalizeConfig(raw: unknown): AppConfig {
     providers,
     search: normalizeSearch(record.search),
     allowWrite: typeof record.allowWrite === "boolean" ? record.allowWrite : true,
+    allowShell: typeof record.allowShell === "boolean" ? record.allowShell : true,
+    allowBrowser: typeof record.allowBrowser === "boolean" ? record.allowBrowser : true,
+    browserHeadless: record.browserHeadless === true,
+    shellTimeoutSeconds:
+      typeof record.shellTimeoutSeconds === "number" && Number.isFinite(record.shellTimeoutSeconds)
+        ? Math.round(clamp(record.shellTimeoutSeconds, 10, 3600))
+        : 600,
     maxSteps:
       typeof record.maxSteps === "number" && Number.isFinite(record.maxSteps)
         ? Math.round(clamp(record.maxSteps, 1, 40))
@@ -376,8 +413,25 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (defaultModel) config.defaultModel = defaultModel;
   const systemPromptExtra = asString(record.systemPromptExtra).trim();
   if (systemPromptExtra) config.systemPromptExtra = systemPromptExtra;
+  const systemIdentity = asString(record.systemIdentity).trim();
+  if (systemIdentity) config.systemIdentity = systemIdentity.slice(0, 2_000);
   const workspace = asString(record.workspace).trim();
   if (workspace) config.workspace = path.resolve(workspace);
+
+  const qqbotRecord = asRecord(record.qqbot);
+  if (qqbotRecord) {
+    const appId = asString(qqbotRecord.appId).trim().slice(0, 64);
+    const appSecret = asString(qqbotRecord.appSecret).trim().slice(0, 128);
+    const owner = asString(qqbotRecord.owner).trim().slice(0, 128);
+    const qqbot: QqBotConfig = { appId };
+    if (appSecret) qqbot.appSecret = appSecret;
+    if (owner) qqbot.owner = owner;
+    qqbot.enabled =
+      typeof qqbotRecord.enabled === "boolean"
+        ? qqbotRecord.enabled
+        : Boolean(appId && appSecret);
+    if (appId || appSecret || owner) config.qqbot = qqbot;
+  }
   return config;
 }
 
@@ -478,6 +532,7 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
       };
       if (key.keyHint) item.keyHint = key.keyHint;
       if (provider.maxTokens) item.maxTokens = provider.maxTokens;
+      if (provider.thinkingBudgetTokens) item.thinkingBudgetTokens = provider.thinkingBudgetTokens;
       return item;
     }),
     search: {
@@ -486,6 +541,10 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
       maxResults: config.search.maxResults ?? 5,
     },
     allowWrite: config.allowWrite,
+    allowShell: config.allowShell !== false,
+    allowBrowser: config.allowBrowser !== false,
+    browserHeadless: config.browserHeadless === true,
+    shellTimeoutSeconds: config.shellTimeoutSeconds ?? 600,
     maxSteps: config.maxSteps,
   };
   if (config.defaultProvider) summary.defaultProvider = config.defaultProvider;
@@ -493,6 +552,17 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
   if (config.search.baseUrl) summary.search.baseUrl = config.search.baseUrl;
   if (searchKey) summary.search.keyHint = `…${searchKey.slice(-4)}`;
   if (config.systemPromptExtra) summary.systemPromptExtra = config.systemPromptExtra;
+  if (config.systemIdentity) summary.systemIdentity = config.systemIdentity;
+  if (config.qqbot?.appId) {
+    const secret = config.qqbot.appSecret?.trim() ?? "";
+    summary.qqbot = {
+      appId: config.qqbot.appId,
+      hasSecret: secret.length > 0,
+      owner: config.qqbot.owner,
+      enabled: config.qqbot.enabled === true,
+    };
+    if (secret) summary.qqbot.secretHint = secret.length <= 8 ? "saved" : `…${secret.slice(-4)}`;
+  }
   return summary;
 }
 

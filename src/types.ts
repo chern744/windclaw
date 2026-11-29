@@ -17,6 +17,8 @@ export interface ProviderConfig {
   vision?: boolean;
   nativeSearch?: boolean;
   maxTokens?: number;
+  /** Extended-thinking budget in tokens; unset/0 keeps thinking off. */
+  thinkingBudgetTokens?: number;
 }
 
 export type SearchBackend = "duckduckgo" | "tavily" | "brave" | "searxng" | "none";
@@ -28,15 +30,30 @@ export interface SearchConfig {
   maxResults?: number;
 }
 
+export interface QqBotConfig {
+  appId: string;
+  appSecret?: string;
+  /** The only openid allowed to /approve or /deny elevation requests. */
+  owner?: string;
+  enabled?: boolean;
+}
+
 export interface AppConfig {
   providers: ProviderConfig[];
   defaultProvider?: string;
   defaultModel?: string;
   search: SearchConfig;
   allowWrite: boolean;
+  allowShell: boolean;
+  allowBrowser: boolean;
+  browserHeadless: boolean;
+  shellTimeoutSeconds: number;
   maxSteps: number;
   systemPromptExtra?: string;
+  /** Replaces the default "You are Windclaw…" identity line when set. */
+  systemIdentity?: string;
   workspace?: string;
+  qqbot?: QqBotConfig;
 }
 
 export interface ImageRef {
@@ -54,11 +71,22 @@ export interface ImagePart extends ImageRef {
   name?: string;
 }
 
+export interface ReasoningPart {
+  type: "reasoning";
+  text: string;
+  /** Anthropic thinking-block signature, required when replaying the block. */
+  signature?: string;
+  /** Anthropic encrypted thinking payload, replayed instead of text. */
+  redactedData?: string;
+}
+
 export interface ToolCallPart {
   type: "tool_call";
   id: string;
   name: string;
   args: unknown;
+  /** Gemini thought signature attached to a function call. */
+  thoughtSignature?: string;
 }
 
 export interface ToolResultPart {
@@ -66,6 +94,8 @@ export interface ToolResultPart {
   id: string;
   name: string;
   content: string;
+  /** Extra content shown in the UI but not sent to the model (e.g. a written file). */
+  display?: string;
   isError?: boolean;
   summary?: string;
   images?: ImageRef[];
@@ -86,6 +116,7 @@ export interface SearchPart {
 export type MessagePart =
   | TextPart
   | ImagePart
+  | ReasoningPart
   | ToolCallPart
   | ToolResultPart
   | SearchPart;
@@ -105,6 +136,32 @@ export interface ChatMessage {
   usage?: Usage;
   stopped?: boolean;
   error?: string;
+  /** QQ gateway message id, for quote/reply lookups (QQ sessions only). */
+  qqMessageId?: string;
+  /** QQ openid of the sender (QQ sessions only). */
+  qqSender?: string;
+  /** QQ nickname of the sender (QQ sessions only). */
+  qqSenderName?: string;
+}
+
+export interface CompactionInfo {
+  /** Dense summary of the messages through `throughMessageId`. */
+  summary: string;
+  /** Id of the last message folded into the summary. */
+  throughMessageId: string;
+  createdAt: number;
+  /** Estimated prompt tokens before and after compacting. */
+  tokensBefore?: number;
+  tokensAfter?: number;
+}
+
+export interface SessionAgentSettings {
+  allowWrite: boolean;
+  allowShell: boolean;
+  allowBrowser: boolean;
+  shellTimeoutSeconds: number;
+  systemIdentity?: string;
+  systemPromptExtra?: string;
 }
 
 export interface StoredSession {
@@ -114,6 +171,17 @@ export interface StoredSession {
   updatedAt: number;
   providerId?: string;
   model?: string;
+  /** Working directory for this conversation. Falls back to the default workspace. */
+  workspace?: string;
+  /** Directories the owner approved for this session beyond its workspace. */
+  grantedRoots?: string[];
+  /**
+   * Per-session overrides of the Agent settings. When absent, the session
+   * follows the global configuration.
+   */
+  agentSettings?: SessionAgentSettings;
+  /** Rolling summary used to fit long conversations into the model's context window. */
+  compaction?: CompactionInfo;
   messages: ChatMessage[];
 }
 
@@ -124,6 +192,8 @@ export interface SessionMeta {
   updatedAt: number;
   providerId?: string;
   model?: string;
+  workspace?: string;
+  agentSettings?: SessionAgentSettings;
   messageCount: number;
   preview?: string;
 }
@@ -139,9 +209,22 @@ export interface ProviderEventText {
   text: string;
 }
 
+export interface ProviderEventReasoning {
+  type: "reasoning";
+  text: string;
+}
+
 export interface ProviderEventToolCall {
   type: "tool_call";
   call: ToolCallPart;
+}
+
+export interface ProviderEventToolArgs {
+  type: "tool_args";
+  index: number;
+  id?: string;
+  name?: string;
+  args: Record<string, unknown>;
 }
 
 export interface ProviderEventSearch {
@@ -160,12 +243,22 @@ export interface ProviderEventNotice {
   message: string;
 }
 
+export interface ToolOutputEvent {
+  type: "tool_output";
+  callId: string;
+  name: string;
+  chunk: string;
+}
+
 export type ProviderEvent =
   | ProviderEventText
+  | ProviderEventReasoning
   | ProviderEventToolCall
+  | ProviderEventToolArgs
   | ProviderEventSearch
   | ProviderEventUsage
-  | ProviderEventNotice;
+  | ProviderEventNotice
+  | ToolOutputEvent;
 
 export interface LoadedImage {
   data: string;
@@ -179,6 +272,8 @@ export interface ProviderRequest {
   messages: ChatMessage[];
   tools: ToolSpec[];
   nativeSearch: boolean;
+  /** Requested extended-thinking budget; each adapter translates it per API. */
+  thinking?: { budgetTokens: number };
   loadImage: (mediaId: string) => Promise<LoadedImage>;
   signal: AbortSignal;
 }

@@ -6,10 +6,10 @@ It runs on your machine with no runtime dependencies beyond Node.js. Provider ke
 
 - **Providers:** OpenAI-compatible chat completions, Anthropic Messages, and Google Gemini.
 - **Models:** fetch model lists from a provider or enter any custom model id.
-- **Tools:** read, write, edit, list, grep, web search, and URL fetch — confined to a workspace.
+- **Tools:** read, write, edit, list, grep, shell commands, web search, URL fetch, and browser automation — file tools confined to a workspace.
 - **Images:** attach images to a message, or let the `read` tool pass images from the workspace to a vision model.
 - **Search:** Anthropic native web search, Gemini Google Search grounding, or a configurable fallback backend (DuckDuckGo, Tavily, Brave, SearXNG).
-- **Local UI:** streaming responses, markdown, tool cards, session history, settings, and a light theme.
+- **Local UI:** streaming responses, markdown, tool cards, session history, settings, and a light theme. Hover any of your messages and click the revert arrow to rewind the conversation to that point, then edit and resend.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ npm install
 npm start
 ```
 
-Windclaw starts at **http://127.0.0.1:4317** and opens your browser. It uses your last chosen workspace, or the current directory on first run.
+Windclaw starts at **http://127.0.0.1:4317** and opens your browser. New chats start in your last chosen default workspace, or the current directory on first run. Each conversation then keeps its own folder, which you can change independently.
 
 To run `windclaw` from **any directory**, link the package once:
 
@@ -63,12 +63,12 @@ windclaw help                    Show help
 Options:
 
 ```text
--w, --workspace <dir>   Workspace the agent may read and edit
+-w, --workspace <dir>   Default folder for new chats
                         (default: last chosen in the web UI, else the current directory)
     --port <port>       Web server port (default: 4317)
     --host <host>       Address to bind (default: 127.0.0.1)
     --no-open           Do not open the browser
-    --read-only         Disable write and edit tools for this run
+    --read-only         Disable file write, edit, and shell tools for this run
     --plain             Plain output (providers)
     --path              Print only the config path (config)
 -h, --help              Show help
@@ -104,19 +104,21 @@ Alternatively, install it globally:
 npm install -g /path/to/windclaw
 ```
 
-If no `--workspace` is passed, Windclaw remembers the last workspace chosen in the web UI. That means you can start `windclaw` from any folder and continue in the project you were last using. `--workspace <dir>` overrides the saved folder for that run only.
+If no `--workspace` is passed, Windclaw remembers the last default workspace chosen in the web UI. That means you can start `windclaw` from any folder and continue in the project you were last using. `--workspace <dir>` overrides the saved default for that run only.
 
 ## Choosing a workspace
 
-The workspace is the only folder the agent's file tools can read or edit.
+The workspace is the only folder the agent's file tools can read or edit. Each conversation stores its own workspace, so two chats can work in different folders without affecting each other.
 
-- Click the folder path at the bottom of the sidebar, or open **Settings → Agent**.
+- Click the folder path at the bottom of the sidebar to change the **current chat's** folder.
+- The same dialog also holds **per-chat agent settings**: file changes, shell, browser automation, shell timeout, agent identity, and extra instructions. Values set there apply to that conversation only; **Settings → Agent** keeps the defaults for new chats.
+- For a new chat, click the folder path before sending the first message to choose where that chat will work.
+- Open **Settings → Agent** to change the **default workspace** used by future chats.
 - Enter an absolute path, a `~/...` path, or a path relative to the current workspace.
-- Choosing **Use folder** applies the change immediately to new messages and saves it to `config.json`.
-- The server refuses to switch while a response is streaming. Stop the response first.
-- Invalid paths, files, and unreadable folders are rejected without changing the current workspace.
+- Invalid paths, files, and unreadable folders are rejected without changing the folder.
+- The chat's folder is saved in its session file. Changing the default does not move existing chats, including a chat that is currently streaming.
 
-Because the workspace is saved, starting `windclaw` from another directory reopens your last project. Use `--workspace` when you want a different folder for a single run.
+Because the default workspace is saved, starting `windclaw` from another directory reopens your last project for new chats. Use `--workspace` when you want a different default for a single run.
 
 ## Providers and models
 
@@ -130,6 +132,31 @@ Because the workspace is saved, starting `windclaw` from another directory reope
 - **Custom model ids** can be entered from the model menu or the provider picker even when a list cannot be fetched.
 - **Vision** can be switched off per provider. When off, the image attachment button is disabled and images returned by tools are not sent to the model.
 - **Native search** is enabled per provider and only applies to Anthropic and Gemini. When native search is on, the fallback `web_search` tool is hidden for that provider.
+
+### Reasoning and thought chains
+
+When a provider returns reasoning or thinking content, Windclaw shows it in a collapsed **Thought process** panel above the answer. Click the panel to show or hide the reasoning.
+
+Reasoning is preserved across tool calls where the provider requires it:
+
+- DeepSeek thinking-mode turns replay `reasoning_content` on follow-up requests. This is required for multi-step tool use and is what prevents a turn from stopping after the first tool call.
+- Anthropic thinking signatures and Gemini thought signatures are preserved when present so follow-up turns remain valid.
+
+Reasoning is stored in the session file along with the conversation. Conversations started before this handling was added do not have the earlier reasoning state stored; start a new chat if a DeepSeek tool-call conversation stops on its second request.
+
+## Long conversations and context compaction
+
+The full conversation stays in the session file, but only what fits the model's context window is sent with each request.
+
+The model picker sits under the message box, next to a `ctx used / window` readout based on the last request's prompt tokens. It turns amber near the limit and red when the context is nearly full.
+
+- **Proactive:** when the model's context window is known (from a fetched model list, for example), older messages are summarized before the request gets close to the limit.
+- **Recovery:** if a provider rejects a request because the prompt is too long, Windclaw reads the limit from the error, summarizes older messages, and retries the same step once. This works even when the model does not report its context window.
+- The newest user turn and the recent tool calls stay verbatim, so the agent keeps working on the current task. Older turns are replaced with a dense summary that preserves goals, decisions, file paths, commands, errors, and unfinished work.
+- Summaries carry forward: each later compaction folds the previous summary into the new one.
+- The UI keeps the complete history. A **Context compacted** divider marks where the summary starts; click it to read the summary.
+
+Compaction uses the same provider and model as the conversation, in the background. Stop still cancels it.
 
 Provider configuration is saved in `config.json`. Keys are never included in API responses sent to the browser; the UI only receives `hasKey`, `keySource`, and a short `keyHint`. Keys saved to the config file are written with permissions restricted to the current user where the platform supports it.
 
@@ -154,20 +181,53 @@ The agent has these tools:
 - `read` — read text or images from the workspace
 - `write` — create or replace a text file
 - `edit` — exact string replacement, with uniqueness checks and a diff summary
+- `ask_user` — ask a clarifying question mid-turn; the answer appears inline in the chat and the agent continues with it
 - `ls` — list files and folders, skipping heavy directories
 - `grep` — regex search with glob filters
+- `shell` — run a non-interactive terminal command in the workspace; set `background: true` for long jobs
+- `shell_status` — read status, new output, and the exit code of a background job
+- `shell_stop` — stop a background job and its child processes
+- `browser_navigate` — open a URL in the agent's browser and read what is on the page
+- `browser_snapshot` — the current page as numbered element refs plus text
+- `browser_click` / `browser_type` / `browser_key` — operate the page by ref
+- `browser_screenshot` — capture the page as an image
+- `browser_evaluate` — run JavaScript in the page
 - `web_search` — fallback search when configured
 - `fetch_url` — fetch a public page as readable text
 
 Safety boundaries:
 
-- All tool paths are resolved inside the workspace. `..` traversal, absolute paths outside it, and symlink escapes are rejected.
+- All file-tool paths are resolved inside the workspace. `..` traversal, absolute paths outside it, and symlink escapes are rejected.
 - Files under `.git` cannot be written or edited.
 - `write` and `edit` are removed entirely when file changes are disabled (`--read-only` or **Allow file changes** off).
+- `shell` is removed when shell commands are disabled or the server is running with `--read-only`. Commands are non-interactive, ignore stdin, cap output, and have their process tree terminated when stopped. On Windows commands run in `cmd.exe`; macOS and Linux use the user's shell.
+- The shell timeout defaults to **600 seconds (10 minutes)** and can be set from 10 seconds to 3600 seconds in **Settings → Agent**. The agent may set a per-command timeout up to 3600 seconds.
+- Background commands (`background: true`) have **no timeout** and keep running between turns, which is the right choice for renders, large builds, and servers. `shell_status` returns new output, status, and exit code; use `waitSeconds` (up to 120) to wait for completion. `shell_stop` terminates the process tree. Jobs are scoped to the chat's workspace, live in memory until the server exits, and are stopped when Windclaw shuts down.
+- Shell commands are **not** path-confined like the file tools. A command can access anything your user account can access, including paths outside the workspace. Only enable shell for workspaces and prompts you trust.
+- **Workspace elevation** works in both surfaces: when the agent needs a folder outside its workspace (a file path, or a shell command naming one) it asks instead of failing — inline Approve/Deny cards in the web chat, `/approve`//`/deny` from the QQ owner. Approval grants the closest directory for the rest of that session; denying fails the operation. The web card shows the exact path before you decide, and the shell scan is heuristic.
+- Browser tools are removed when **Allow browser automation** is off or the server runs with `--read-only`. They drive a Chromium browser found on the machine (Edge by default on Windows) over its DevTools Protocol — no runtime dependency. The window is visible by default (**Settings → Agent** can run it headless), all chats share it, and its profile lives in the Windclaw folder so sign-ins persist between runs. The agent can use any site you are signed in to and submit forms with trusted input events, so treat browser tools with the same trust as shell. Set `WINDCLAW_BROWSER_PATH` to a browser executable to override discovery, and `WINDCLAW_BROWSER_ARGS` to append launch flags — for example `--no-sandbox --disable-gpu` where Chromium's sandbox cannot run.
+- **Android / Termux:** the core app runs natively under Termux's Node (`pkg install nodejs`; keep the workspace in Termux home, not on shared storage). For the browser tools, install a Chromium build such as `chromium` from the tur repository, turn on **Run browser headless**, and start Windclaw with `WINDCLAW_BROWSER_ARGS="--no-sandbox --disable-gpu"` — Android kernels do not provide the namespaces Chromium's sandbox needs, so headless alone is not enough. Firefox does not work (the tools speak Chromium's DevTools Protocol). This combination is expected to work but is not part of the test matrix; inside a `proot-distro` the same variables apply to a Debian chromium.
 - The server binds to `127.0.0.1` by default. Binding to `0.0.0.0` prints a warning — the server has no authentication, so only expose it on networks you trust.
 - Responses include a restrictive Content Security Policy and JSON content-type checks on API writes.
 
-Windclaw is an agent, not a sandbox. Review changes it makes to your workspace before committing them.
+Windclaw is an agent, not a sandbox. Shell commands and file edits can affect your machine. Review commands and changes before relying on them.
+
+## QQ bot
+
+Windclaw can connect to a bot on the QQ open platform (q.qq.com) so the agent can be driven from QQ itself. Set it up under **Settings → QQ bot**:
+
+1. Paste your bot's **App ID** and **App Secret** and turn on **Connect the bot**. Windclaw fetches access tokens and connects to the official WebSocket gateway while it runs.
+2. Paste your **owner openid** — the only user allowed to decide access requests. Until it is set, every sender's openid is printed in the server console (and the bot hints at it once in private chat), so you can copy it into the field.
+3. Message the bot: an **@mention in a group** or a **private message** starts a turn on the default provider/model. Each QQ chat maps to its own agent session (persisted across restarts), and that session's history is the context QQ's gateway does not provide. Sessions show up in the web sidebar too.
+4. Group messages without an @mention are kept as context: the next @mention receives a `[History messages]` block covering everything said since the previous mention. Every sender is labelled `[from QQ name (openid)]` with their QQ nickname (the in-group name in groups). A quoted message arrives as a `[Quoted message]` block with the original sender's label when the quote can be matched to a stored or buffered message; its images are re-attached.
+
+Access beyond the workspace is owner-gated:
+
+- QQ sessions work in the default workspace. When the agent needs a folder outside it — a file path, or a shell command naming one — it asks in the chat, and the **owner** replies `/approve` or `/deny`. Approval grants that directory for the rest of that QQ session (stored in the session file).
+- A shell command that names an outside path is blocked until approved; the scan is heuristic, so treat the QQ-connected machine as you would any exposed agent.
+- If the agent asks a clarifying question (`ask_user`), the question appears in QQ and your next message in that chat becomes the answer.
+
+Caveats: plain text messages do not render markdown; replies are chunked to platform message limits; passive replies are tied to the triggering message and platform windows/quotas apply; the gateway requires an internet connection and the bot needs group-message permissions on the platform.
 
 ## Images
 
@@ -178,9 +238,10 @@ Attach up to six PNG, JPEG, WebP, or GIF images per message, up to 8 MB each. Im
 Windclaw uses `~/.windclaw` by default:
 
 ```text
-~/.windclaw/config.json    Providers, search settings, agent preferences, last workspace
+~/.windclaw/config.json    Providers, search settings, agent preferences, default workspace
 ~/.windclaw/sessions/      One JSON file per conversation
 ~/.windclaw/media/         Uploaded and tool-attached images
+~/.windclaw/browser/       Chromium profile for the browser automation tools (logins persist here)
 ```
 
 Set `WINDCLAW_HOME` to use a different folder:
@@ -246,14 +307,14 @@ For manual UI testing without an API key, run the mock provider and point a prov
 node tests/fixtures/mock-provider.ts --port 4599
 ```
 
-Then configure a Custom OpenAI-compatible provider with base URL `http://127.0.0.1:4599/v1`, any key, and models `mock-chat` or `mock-vision`. Prompts containing `hello` return markdown without tools; `search` exercises the fallback search tool; `slow` streams a long response for testing Stop.
+Then configure a Custom OpenAI-compatible provider with base URL `http://127.0.0.1:4599/v1`, any key, and models `mock-chat`, `mock-vision`, or `deepseek-flash`. Prompts containing `hello` return markdown without tools; `write` streams a file's content into the tool card as it is generated; `browser` makes the agent open a local test page with the browser tools; `ask` makes the agent ask you a clarifying question mid-turn; `search` exercises the fallback search tool; `shell` runs a sample terminal command; `slow` streams a long response for testing Stop. The `deepseek-flash` model also emits reasoning and rejects follow-up tool requests that do not replay it, so it can test both thought panels and multi-step tool loops.
 
 ## Limitations
 
 - Node.js 22.18+ is required for native TypeScript execution.
 - Provider APIs change; if a provider rejects a request, check its error message in the chat and verify the base URL and model id.
 - DuckDuckGo fallback search is best-effort and may be blocked by rate limits.
-- Windclaw does not include a code sandbox, approval prompts, or a diff pane. Writes are immediate inside the workspace.
+- Windclaw does not include a code sandbox, approval prompts, or a diff pane. Writes and shell commands are immediate inside the workspace, and shell commands can reach outside it.
 - The server is designed for one local user. There is no multi-user auth or remote access hardening.
 
 ## License

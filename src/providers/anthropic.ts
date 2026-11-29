@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ProviderAdapter,
+  ReasoningPart,
   SearchPart,
   SearchResult,
   TextPart,
@@ -8,7 +9,14 @@ import type {
   Usage,
 } from "../types.ts";
 import { isAbortError } from "../util.ts";
-import { networkError, parseToolArguments, readSse, responseError } from "./common.ts";
+import {
+  networkError,
+  parsePartialToolArguments,
+  parseToolArguments,
+  readSse,
+  responseError,
+  toolArgsPreviewDue,
+} from "./common.ts";
 
 type AnthropicBlock =
   | { type: "text"; text: string }
@@ -17,6 +25,8 @@ type AnthropicBlock =
       source: { type: "base64"; media_type: string; data: string };
     }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "thinking"; thinking: string; signature?: string }
+  | { type: "redacted_thinking"; data: string }
   | {
       type: "tool_result";
       tool_use_id: string;
@@ -69,9 +79,20 @@ async function toAnthropicMessages(
       continue;
     }
     if (message.role === "assistant") {
+      const reasoningBlocks: AnthropicBlock[] = [];
       const blocks: AnthropicBlock[] = [];
       for (const part of message.parts) {
-        if (part.type === "text" && part.text.trim()) {
+        if (part.type === "reasoning") {
+          if (part.redactedData) {
+            reasoningBlocks.push({ type: "redacted_thinking", data: part.redactedData });
+          } else if (part.signature && part.text) {
+            reasoningBlocks.push({
+              type: "thinking",
+              thinking: part.text,
+              signature: part.signature,
+            });
+          }
+        } else if (part.type === "text" && part.text.trim()) {
           blocks.push({ type: "text", text: part.text });
         } else if (part.type === "tool_call") {
           blocks.push({
@@ -85,7 +106,7 @@ async function toAnthropicMessages(
           });
         }
       }
-      push("assistant", blocks);
+      push("assistant", [...reasoningBlocks, ...blocks]);
       continue;
     }
     if (message.role === "tool") {
@@ -167,6 +188,16 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
   }
   if (tools.length > 0) body.tools = tools;
 
+  // Extended thinking must be requested explicitly; the API also requires
+  // max_tokens above the budget and temperature 1 (we never send one).
+  const thinkingBudget = request.thinking?.budgetTokens ?? 0;
+  if (thinkingBudget >= 1024) {
+    body.thinking = { type: "enabled", budget_tokens: thinkingBudget };
+    if ((request.provider.maxTokens ?? 8192) <= thinkingBudget) {
+      body.max_tokens = thinkingBudget + 1024;
+    }
+  }
+
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
@@ -180,7 +211,7 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5 * 60_000)]),
+      signal: request.signal,
     });
   } catch (error) {
     if (isAbortError(error)) throw error;
@@ -192,11 +223,22 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
   let text = "";
   let usage: Usage | undefined;
   let stopReason = "";
+  const reasoningParts: ReasoningPart[] = [];
+  const thinkingBlocks = new Map<
+    number,
+    { text: string; signature: string; redactedData?: string }
+  >();
   const searchParts: SearchPart[] = [];
   const toolParts: ToolCallPart[] = [];
   const pendingTools = new Map<
     number,
-    { id: string; name: string; input: Record<string, unknown>; json: string }
+    {
+      id: string;
+      name: string;
+      input: Record<string, unknown>;
+      json: string;
+      previewAt: number;
+    }
   >();
   const pendingServerTools = new Map<
     number,
@@ -239,7 +281,18 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
         const index = typeof event.index === "number" ? event.index : 0;
         const block = event.content_block as Record<string, unknown> | undefined;
         if (!block) continue;
-        if (block.type === "text" && typeof block.text === "string" && block.text) {
+        if (block.type === "thinking") {
+          const thinking = typeof block.thinking === "string" ? block.thinking : "";
+          const signature = typeof block.signature === "string" ? block.signature : "";
+          thinkingBlocks.set(index, { text: thinking, signature });
+          if (thinking) yield { type: "reasoning", text: thinking };
+        } else if (block.type === "redacted_thinking") {
+          thinkingBlocks.set(index, {
+            text: "",
+            signature: "",
+            redactedData: typeof block.data === "string" ? block.data : "",
+          });
+        } else if (block.type === "text" && typeof block.text === "string" && block.text) {
           text += block.text;
           yield { type: "text", text: block.text };
         } else if (block.type === "tool_use") {
@@ -249,7 +302,7 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
             block.input && typeof block.input === "object"
               ? (block.input as Record<string, unknown>)
               : {};
-          pendingTools.set(index, { id, name, input, json: "" });
+          pendingTools.set(index, { id, name, input, json: "", previewAt: 0 });
         } else if (block.type === "server_tool_use") {
           const id = typeof block.id === "string" ? block.id : `server_${index}`;
           const name = typeof block.name === "string" ? block.name : "web_search";
@@ -292,17 +345,62 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
         const index = typeof event.index === "number" ? event.index : 0;
         const delta = event.delta as Record<string, unknown> | undefined;
         if (!delta) continue;
-        if (delta.type === "text_delta" && typeof delta.text === "string") {
+        if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          const pendingThinking = thinkingBlocks.get(index);
+          if (pendingThinking) {
+            pendingThinking.text += delta.thinking;
+            yield { type: "reasoning", text: delta.thinking };
+          }
+        } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
+          const pendingThinking = thinkingBlocks.get(index);
+          if (pendingThinking) pendingThinking.signature += delta.signature;
+        } else if (delta.type === "text_delta" && typeof delta.text === "string") {
           text += delta.text;
           yield { type: "text", text: delta.text };
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-          const pending = pendingTools.get(index) ?? pendingServerTools.get(index);
-          if (pending) pending.json += delta.partial_json;
+          const pending = pendingTools.get(index);
+          if (pending) {
+            pending.json += delta.partial_json;
+            // Preview the arguments while the block is still streaming so the
+            // UI can show what is being written as it arrives. The call itself
+            // is still built from the complete arguments when the block stops.
+            if (toolArgsPreviewDue(pending.previewAt, pending.json.length)) {
+              pending.previewAt = Date.now();
+              yield {
+                type: "tool_args",
+                index,
+                id: pending.id,
+                name: pending.name,
+                args: parsePartialToolArguments(pending.json),
+              };
+            }
+          } else {
+            // Server tools are not previewed; their results arrive through
+            // the search event instead.
+            const serverPending = pendingServerTools.get(index);
+            if (serverPending) serverPending.json += delta.partial_json;
+          }
         }
         continue;
       }
       if (eventType === "content_block_stop") {
         const index = typeof event.index === "number" ? event.index : 0;
+        const thinking = thinkingBlocks.get(index);
+        if (thinking) {
+          thinkingBlocks.delete(index);
+          if (thinking.redactedData) {
+            reasoningParts.push({
+              type: "reasoning",
+              text: "",
+              redactedData: thinking.redactedData,
+            });
+          } else if (thinking.text || thinking.signature) {
+            const part: ReasoningPart = { type: "reasoning", text: thinking.text };
+            if (thinking.signature) part.signature = thinking.signature;
+            reasoningParts.push(part);
+          }
+          continue;
+        }
         const serverPending = pendingServerTools.get(index);
         if (serverPending) {
           pendingServerTools.delete(index);
@@ -352,7 +450,8 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
     throw networkError(error, request.provider);
   }
 
-  const parts: Array<TextPart | ToolCallPart | SearchPart> = [];
+  const parts: Array<ReasoningPart | TextPart | ToolCallPart | SearchPart> = [];
+  parts.push(...reasoningParts);
   if (text.trim()) parts.push({ type: "text", text: text.trim() });
   parts.push(...searchParts, ...toolParts);
   if (stopReason === "max_tokens") {

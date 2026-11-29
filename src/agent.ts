@@ -1,5 +1,13 @@
 import os from "node:os";
 import { createTools, findTool, summarizeToolInput, toolSpecs } from "./tools.ts";
+import {
+  buildHistory,
+  compactSession,
+  contextLimitFromError,
+  contextWindowFor,
+  isContextOverflowError,
+  type CompactOutcome,
+} from "./compact.ts";
 import { adapterFor, nativeSearchEnabled, visionEnabled } from "./providers/index.ts";
 import {
   errorMessage,
@@ -23,11 +31,28 @@ import type {
 
 export type AgentEvent =
   | { type: "delta"; stepId: string; text: string }
+  | { type: "reasoning"; stepId: string; text: string }
   | { type: "search"; stepId: string; query: string; results?: SearchResult[] }
   | { type: "usage"; stepId: string; usage: Usage }
   | { type: "notice"; message: string }
+  | {
+      type: "compacted";
+      summary: string;
+      throughMessageId: string;
+      tokensBefore: number;
+      tokensAfter: number;
+    }
   | { type: "assistant"; message: ChatMessage }
-  | { type: "tool_start"; callId: string; name: string; args: unknown; title: string }
+  | { type: "elevation"; id: string; path: string; action: string; callId?: string }
+  | {
+      type: "tool_args";
+      stepId: string;
+      callId?: string;
+      index: number;
+      name?: string;
+      args: Record<string, unknown>;
+    }
+  | { type: "tool_start"; callId: string; name: string; args: unknown; title: string; streaming?: boolean }
   | {
       type: "tool_end";
       callId: string;
@@ -35,8 +60,11 @@ export type AgentEvent =
       isError: boolean;
       summary?: string;
       content: string;
+      display?: string;
       images?: ImageRef[];
+      streaming?: boolean;
     }
+  | { type: "tool_output"; callId: string; name: string; chunk: string }
   | { type: "tool_message"; message: ChatMessage }
   | { type: "error"; message: string };
 
@@ -51,6 +79,10 @@ export interface RunAgentOptions {
   media: MediaStore;
   emit: (event: AgentEvent) => void;
   signal: AbortSignal;
+  /** Extra directories granted for this session (QQ elevation). */
+  extraRoots?: string[];
+  /** User approval hook for access outside the workspace (QQ or web). */
+  onElevation?: (request: { path: string; action: string; callId?: string }) => Promise<boolean>;
 }
 
 export interface RunAgentResult {
@@ -75,58 +107,15 @@ function messageHasContent(message: ChatMessage): boolean {
   });
 }
 
-/**
- * Keep provider histories valid after an aborted or failed step: only retain
- * tool calls that have a matching tool result, and only retain tool results
- * that belong to a retained call.
- */
-export function sanitizeHistory(messages: ChatMessage[]): ChatMessage[] {
-  const resultIds = new Set<string>();
-  for (const message of messages) {
-    if (message.role !== "tool") continue;
-    for (const part of message.parts) {
-      if (part.type === "tool_result") resultIds.add(part.id);
-    }
-  }
-  const callIds = new Set<string>();
-  for (const message of messages) {
-    if (message.role !== "assistant") continue;
-    for (const part of message.parts) {
-      if (part.type === "tool_call" && resultIds.has(part.id)) callIds.add(part.id);
-    }
-  }
-  const cleaned: ChatMessage[] = [];
-  for (const message of messages) {
-    if (message.role === "user") {
-      if (messageHasContent(message)) cleaned.push(message);
-      continue;
-    }
-    if (message.role === "assistant") {
-      const parts = message.parts.filter((part) => {
-        if (part.type === "tool_call") return callIds.has(part.id);
-        if (part.type === "search") return false;
-        return true;
-      });
-      if (parts.length === 0) continue;
-      cleaned.push({ ...message, parts });
-      continue;
-    }
-    if (message.role === "tool") {
-      const parts = message.parts.filter(
-        (part): part is ToolResultPart => part.type === "tool_result" && callIds.has(part.id),
-      );
-      if (parts.length === 0) continue;
-      cleaned.push({ ...message, parts });
-    }
-  }
-  return cleaned;
-}
-
 function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], nativeSearch: boolean): string {
   const date = new Date().toISOString().slice(0, 10);
   const writeAllowed = options.config.allowWrite && !options.readOnly;
+  // The first line is the agent's identity; a custom one replaces the default.
+  const identity =
+    options.config.systemIdentity?.trim() ||
+    "You are Windclaw, a helpful AI agent running locally on the user's computer.";
   const lines = [
-    "You are Windclaw, a helpful AI agent running locally on the user's computer.",
+    identity,
     "",
     `Workspace root: ${options.workspace}`,
     `Platform: ${os.platform()} (${os.arch()})`,
@@ -135,7 +124,7 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
     "You can use tools to inspect the workspace, edit files, and search the web.",
     "",
     "Tool guidelines:",
-    "- Use paths relative to the workspace root. Never try to access files outside it.",
+    "- Use paths relative to the workspace root. Never try to access files outside it without permission.",
     "- Read a file before editing it. Use edit for surgical changes and write for new files or full rewrites.",
     "- Match the existing style, imports, and structure of the code you change.",
     "- Do not invent file contents or claim an edit succeeded unless a tool confirmed it.",
@@ -160,6 +149,20 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
       "- Web search is not configured, so do not assume you can look things up online. Say so if current information is needed.",
     );
   }
+  if (toolNames.includes("shell")) {
+    lines.push(
+      "- Use the shell tool for builds, tests, package installs, git, and other terminal work. Commands run non-interactively in the workspace; avoid commands that wait for input and use non-interactive flags where needed.",
+    );
+    if (toolNames.includes("shell_status")) {
+      lines.push(
+        "- For long-running commands such as renders, large builds, or servers, start them with shell background: true, then check progress with shell_status and terminate them with shell_stop. Do not block a turn waiting on a long command.",
+      );
+    }
+  } else {
+    lines.push(
+      "- Shell commands are disabled for this run. Do not claim to have run terminal commands.",
+    );
+  }
   if (!writeAllowed) {
     lines.push(
       "- File writes are disabled for this run. You can read and search, but do not claim to have changed files.",
@@ -179,10 +182,12 @@ function partialAssistant(
   stepId: string,
   text: string,
   searches: SearchPart[],
+  reasoning: string,
   usage: Usage | undefined,
   options: { stopped?: boolean; error?: string },
 ): ChatMessage {
   const parts: MessagePart[] = [];
+  if (reasoning.trim()) parts.push({ type: "reasoning", text: reasoning });
   if (text.trim()) parts.push({ type: "text", text: text.trim() });
   parts.push(...searches);
   const message: ChatMessage = {
@@ -211,15 +216,19 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
   let tools = createTools({
     workspace: options.workspace,
     allowWrite,
+    allowShell: config.allowShell !== false && !options.readOnly,
+    allowBrowser: config.allowBrowser !== false && !options.readOnly,
+    browserHeadless: config.browserHeadless === true,
+    shellTimeoutSeconds: config.shellTimeoutSeconds,
     supportsImages: supportsVision,
     search: config.search,
     media: options.media,
+    extraRoots: options.extraRoots,
   });
   if (nativeSearch) tools = tools.filter((tool) => tool.name !== "web_search");
   const specs = toolSpecs(tools);
   const system = buildSystemPrompt(options, tools.map((tool) => tool.name), nativeSearch);
   const adapter = adapterFor(provider);
-  const maxSteps = config.maxSteps;
 
   const loadImage = async (mediaId: string): Promise<{ data: string; mime: string }> => {
     const { buffer, mime } = options.media.read(mediaId);
@@ -230,13 +239,71 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     emit({ type: "error", message });
   };
 
-  for (let step = 0; step < maxSteps; step += 1) {
+  const saveFailure = (stepId: string, detail: string): void => {
+    const failure: ChatMessage = {
+      id: stepId,
+      role: "assistant",
+      parts: [],
+      createdAt: Date.now(),
+      error: detail,
+    };
+    session.messages.push(failure);
+    try {
+      options.sessions.save(session);
+    } catch {
+      // The session may be read-only or the disk may be unavailable.
+    }
+    emit({ type: "assistant", message: failure });
+  };
+
+  let windowHint = contextWindowFor(provider, model);
+  let overflowRetries = 0;
+
+  const emitCompacted = (outcome: CompactOutcome): void => {
+    emit({
+      type: "compacted",
+      summary: outcome.summary,
+      throughMessageId: outcome.throughMessageId,
+      tokensBefore: outcome.tokensBefore,
+      tokensAfter: outcome.tokensAfter,
+    });
+  };
+
+  const compact = async (force: boolean): Promise<CompactOutcome | null> =>
+    compactSession({
+      session,
+      provider,
+      model,
+      system,
+      tools: specs,
+      signal,
+      sessions: options.sessions,
+      ...(force ? { force: true } : {}),
+      ...(windowHint ? { window: windowHint } : {}),
+    });
+
+  for (let step = 0; ; step += 1) {
     if (signal.aborted) {
       return { usage: totalUsage, stopped: true };
     }
+
+    try {
+      const proactive = await compact(false);
+      if (proactive) emitCompacted(proactive);
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) {
+        return { usage: totalUsage, stopped: true };
+      }
+      emit({
+        type: "notice",
+        message: `Could not compact the conversation: ${errorMessage(error)}`,
+      });
+    }
+
     const stepId = randomId(8);
-    const history = sanitizeHistory(session.messages);
+    const history = buildHistory(session);
     let streamedText = "";
+    let streamedReasoning = "";
     const streamedSearches: SearchPart[] = [];
     let stepUsage: Usage | undefined;
     let result: ProviderResult | undefined;
@@ -249,12 +316,17 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         messages: history,
         tools: specs,
         nativeSearch,
+        thinking: provider.thinkingBudgetTokens
+          ? { budgetTokens: provider.thinkingBudgetTokens }
+          : undefined,
         loadImage,
         signal,
       }) as AsyncGenerator<unknown, ProviderResult, void>;
     } catch (error) {
-      emitError(errorMessage(error));
-      return { usage: totalUsage, stopped: false, error: errorMessage(error) };
+      const detail = errorMessage(error);
+      emitError(detail);
+      saveFailure(stepId, detail);
+      return { usage: totalUsage, stopped: false, error: detail };
     }
 
     try {
@@ -266,13 +338,25 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         }
         const event = next.value as
           | { type: "text"; text: string }
+          | { type: "reasoning"; text: string }
           | { type: "search"; query: string; results?: SearchResult[] }
           | { type: "usage"; usage: Usage }
           | { type: "notice"; message: string }
-          | { type: "tool_call" };
+          | { type: "tool_call" }
+          | {
+              type: "tool_args";
+              index: number;
+              id?: string;
+              name?: string;
+              args: Record<string, unknown>;
+            }
+          | { type: "tool_output"; callId: string; name: string; chunk: string };
         if (event.type === "text") {
           streamedText += event.text;
           emit({ type: "delta", stepId, text: event.text });
+        } else if (event.type === "reasoning") {
+          streamedReasoning += event.text;
+          emit({ type: "reasoning", stepId, text: event.text });
         } else if (event.type === "search") {
           const searchPart: SearchPart = {
             type: "search",
@@ -291,16 +375,66 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
           emit({ type: "usage", stepId, usage: event.usage });
         } else if (event.type === "notice") {
           emit({ type: "notice", message: event.message });
+        } else if (event.type === "tool_args") {
+          // Preview of a tool call whose arguments are still streaming. It is
+          // display-only: the call itself is built from the complete
+          // arguments once the provider generator returns.
+          emit({
+            type: "tool_args",
+            stepId,
+            index: event.index,
+            ...(event.id ? { callId: event.id } : {}),
+            ...(event.name ? { name: event.name } : {}),
+            args: event.args,
+          });
         }
       }
     } catch (error) {
       const aborted = signal.aborted || isAbortError(error);
       const detail = aborted ? "Stopped by user." : errorMessage(error);
-      if (streamedText.trim() || streamedSearches.length > 0) {
-        const partial = partialAssistant(stepId, streamedText, streamedSearches, stepUsage, {
-          stopped: aborted,
-          ...(aborted ? {} : { error: detail }),
-        });
+
+      if (
+        !aborted &&
+        overflowRetries < 2 &&
+        !streamedText.trim() &&
+        !streamedReasoning.trim() &&
+        streamedSearches.length === 0 &&
+        isContextOverflowError(detail)
+      ) {
+        const inferred = contextLimitFromError(detail);
+        if (inferred) windowHint = inferred;
+        try {
+          const compacted = await compact(true);
+          if (compacted) {
+            overflowRetries += 1;
+            emitCompacted(compacted);
+            // Retry this step with the compacted history without using a step.
+            step -= 1;
+            continue;
+          }
+        } catch (compactError) {
+          if (signal.aborted || isAbortError(compactError)) {
+            return { usage: totalUsage, stopped: true };
+          }
+          emit({
+            type: "notice",
+            message: `Could not compact the conversation: ${errorMessage(compactError)}`,
+          });
+        }
+      }
+
+      if (streamedText.trim() || streamedReasoning.trim() || streamedSearches.length > 0) {
+        const partial = partialAssistant(
+          stepId,
+          streamedText,
+          streamedSearches,
+          streamedReasoning,
+          stepUsage,
+          {
+            stopped: aborted,
+            ...(aborted ? {} : { error: detail }),
+          },
+        );
         session.messages.push(partial);
         try {
           options.sessions.save(session);
@@ -308,6 +442,8 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
           // The session store may be unavailable; still let the UI show the partial.
         }
         if (partial.parts.length > 0) emit({ type: "assistant", message: partial });
+      } else if (!aborted) {
+        saveFailure(stepId, detail);
       }
       addUsage(totalUsage, stepUsage);
       if (!aborted) emitError(detail);
@@ -317,6 +453,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     if (!result) {
       const detail = "The provider returned an empty response.";
       emitError(detail);
+      saveFailure(stepId, detail);
       return { usage: totalUsage, stopped: false, error: detail };
     }
 
@@ -332,6 +469,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     if (!messageHasContent(assistant)) {
       const detail = "The model returned no text or tool calls.";
       emitError(detail);
+      saveFailure(stepId, detail);
       return { usage: totalUsage, stopped: false, error: detail };
     }
     session.messages.push(assistant);
@@ -345,13 +483,14 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
       return { usage: totalUsage, stopped: false };
     }
 
-    const stepLimitReached = step + 1 >= maxSteps;
     for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
       const call = calls[callIndex]!;
       const tool = findTool(tools, call.name);
       const title = summarizeToolInput(call.name, call.args);
-      emit({ type: "tool_start", callId: call.id, name: call.name, args: call.args, title });
+      const streaming = Boolean(tool && tool.stream);
+      emit({ type: "tool_start", callId: call.id, name: call.name, args: call.args, title, streaming });
       let content = "";
+      let display: string | undefined;
       let isError = false;
       let summary: string | undefined;
       let images: ImageRef[] | undefined;
@@ -382,9 +521,23 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
               call.args && typeof call.args === "object"
                 ? (call.args as Record<string, unknown>)
                 : {},
-              { signal },
+              {
+                signal,
+                callId: call.id,
+                onElevation: options.onElevation,
+                onOutput: (_target, text) => {
+                  if (!text) return;
+                  emit({
+                    type: "tool_output",
+                    callId: call.id,
+                    name: call.name,
+                    chunk: text,
+                  });
+                },
+              },
             );
             content = outcome.content;
+            display = outcome.display;
             isError = outcome.isError === true;
             summary = outcome.summary;
             images = outcome.images;
@@ -410,6 +563,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         isError,
       };
       if (summary) resultPart.summary = summary;
+      if (display) resultPart.display = display;
       if (images && images.length > 0) {
         resultPart.images = images;
         content += images.map((image) => `\n[Attached image ${image.mediaId}]`).join("");
@@ -429,7 +583,9 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         isError,
         ...(summary ? { summary } : {}),
         content,
+        ...(display ? { display } : {}),
         ...(images ? { images } : {}),
+        ...(streaming ? { streaming } : {}),
       });
       emit({ type: "tool_message", message: toolMessage });
 
@@ -473,16 +629,6 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
       }
     }
 
-    if (stepLimitReached) {
-      emit({
-        type: "notice",
-        message: `Reached the step limit (${maxSteps}). Ask Windclaw to continue if you need more.`,
-      });
-      return { usage: totalUsage, stopped: false };
-    }
-
     await sleep(10);
   }
-
-  return { usage: totalUsage, stopped: false };
 }

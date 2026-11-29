@@ -58,12 +58,7 @@
           <button class="icon-btn menu-btn" id="open-sidebar" title="Open sidebar" aria-label="Open sidebar">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
           </button>
-          <button class="model-picker" id="model-btn" aria-haspopup="dialog" aria-expanded="false">
-            <span class="model-provider" id="model-provider">Windclaw</span>
-            <span class="model-divider">/</span>
-            <span class="model-name" id="model-name">Loading…</span>
-            <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg>
-          </button>
+          <h1 id="page-title" class="page-title"></h1>
 
           <div class="topbar-right">
             <span class="pill muted-pill hidden" id="readonly-pill" title="Writes are disabled for this run">
@@ -88,14 +83,13 @@
           </div>
         </header>
 
-        <div class="model-menu hidden" id="model-menu" role="dialog" aria-label="Choose a model"></div>
-
         <section class="chat" id="chat">
           <div class="messages" id="messages"></div>
           <div class="empty-state" id="empty-state"></div>
         </section>
 
         <div class="composer-zone">
+          <div class="model-menu hidden" id="model-menu" role="dialog" aria-label="Choose a model"></div>
           <form class="composer" id="composer" autocomplete="off">
             <div class="attachments" id="attachments"></div>
             <div class="composer-input">
@@ -118,7 +112,23 @@
               </button>
             </div>
             <div class="composer-meta">
-              <span>Enter to send · Shift+Enter for a new line</span>
+              <button
+                type="button"
+                class="model-picker composer-model"
+                id="model-btn"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+              >
+                <span class="model-provider" id="model-provider">Windclaw</span>
+                <span class="model-divider">/</span>
+                <span class="model-name" id="model-name">Loading…</span>
+                <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg>
+              </button>
+              <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <span class="context-usage" id="context-usage" role="img" aria-label="Context usage">
+                <span class="context-bar"><span class="context-bar-fill"></span></span>
+                <span class="context-label"></span>
+              </span>
               <span id="composer-status"></span>
             </div>
             <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
@@ -126,6 +136,89 @@
           <p class="disclaimer">Windclaw runs locally. Tools can read and edit files in your workspace.</p>
         </div>
       </main>
+    </div>
+
+    <div class="modal-layer hidden" id="workspace-layer">
+      <div class="modal workspace-modal" role="dialog" aria-modal="true" aria-labelledby="workspace-modal-title">
+        <header class="modal-head">
+          <div>
+            <h2 id="workspace-modal-title">Chat workspace</h2>
+            <p class="muted" id="workspace-modal-subtitle"></p>
+          </div>
+          <button class="icon-btn" id="workspace-modal-close" title="Close" aria-label="Close workspace dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </header>
+        <div class="workspace-modal-body">
+          <div class="field">
+            <label for="chat-workspace-input">Folder for this conversation</label>
+            <div class="workspace-path-row">
+              <input
+                id="chat-workspace-input"
+                type="text"
+                placeholder="/path/to/your/project"
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <button type="button" class="btn ghost" id="chat-workspace-browse">Browse folders</button>
+            </div>
+            <p class="hint" id="chat-workspace-hint"></p>
+          </div>
+          <div class="folder-picker hidden" id="folder-picker">
+            <div class="folder-picker-bar">
+              <button type="button" class="icon-btn" id="folder-up" title="Parent folder" aria-label="Parent folder">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+              </button>
+              <button type="button" class="btn ghost small" id="folder-home">Home</button>
+              <button type="button" class="btn ghost small hidden" id="folder-drives">Drives</button>
+              <span class="folder-picker-path" id="folder-picker-path"></span>
+            </div>
+            <div class="folder-picker-list" id="folder-picker-list" aria-label="Folders"></div>
+          </div>
+          <p class="hint" id="chat-workspace-error"></p>
+          <div class="chat-agent-section">
+            <p class="chat-agent-title">Agent behavior</p>
+            <label class="check-row">
+              <input type="checkbox" id="chat-allow-write" />
+              <span>Allow file changes <span class="sub">— enables edit and write</span></span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="chat-allow-shell" />
+              <span>Allow shell commands</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="chat-allow-browser" />
+              <span>Allow browser automation</span>
+            </label>
+            <div class="chat-timeout-row">
+              <label for="chat-shell-timeout">Shell timeout (s)</label>
+              <input id="chat-shell-timeout" type="number" min="10" max="3600" step="10" />
+            </div>
+            <div class="field">
+              <label for="chat-system-identity">Agent identity</label>
+              <textarea
+                id="chat-system-identity"
+                rows="3"
+                placeholder="You are Windclaw, a helpful AI agent running locally on the user's computer."
+              ></textarea>
+            </div>
+            <div class="field">
+              <label for="chat-system-extra">Extra instructions</label>
+              <textarea
+                id="chat-system-extra"
+                rows="3"
+                placeholder="Optional extra system instructions…"
+              ></textarea>
+            </div>
+            <p class="hint">Leave empty to use the defaults from Settings → Agent.</p>
+          </div>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="link" id="chat-workspace-default">Use default folder</button>
+          <button type="button" class="btn ghost" id="chat-workspace-cancel">Cancel</button>
+          <button type="button" class="btn primary" id="chat-workspace-apply">Use folder</button>
+        </footer>
+      </div>
     </div>
 
     <div class="modal-layer hidden" id="settings-layer">
@@ -145,6 +238,7 @@
             <button type="button" class="active" data-tab="providers">Providers</button>
             <button type="button" data-tab="search">Web search</button>
             <button type="button" data-tab="agent">Agent</button>
+            <button type="button" data-tab="qqbot">QQ bot</button>
           </nav>
 
           <div class="tab-panels">
@@ -206,10 +300,10 @@
             <section class="tab-panel" data-panel="agent">
               <div class="panel-intro">
                 <h3>Agent behavior</h3>
-                <p>Control what the agent can touch, where it works, and how many tool rounds it may use in one reply.</p>
+                <p>Control what the agent can touch, where it works, and whether it can run terminal commands.</p>
               </div>
               <div class="field">
-                <label for="workspace-input">Workspace folder</label>
+                <label for="workspace-input">Default workspace folder</label>
                 <div class="workspace-edit">
                   <input
                     id="workspace-input"
@@ -229,10 +323,52 @@
                   <small>Enables the edit and write tools. When off, the agent can only read, list, and search.</small>
                 </span>
               </label>
+              <label class="switch-row">
+                <input type="checkbox" id="allow-shell" />
+                <span>
+                  <strong>Allow shell commands</strong>
+                  <small>
+                    Lets the agent run non-interactive terminal commands in the workspace, including builds, tests,
+                    package installs, and git. Commands can access files outside the workspace. Disabled in read-only runs.
+                  </small>
+                </span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="allow-browser" />
+                <span>
+                  <strong>Allow browser automation</strong>
+                  <small>
+                    Lets the agent open, read, and operate a Chromium browser (Edge or Chrome) through tools such as
+                    navigate, click, type, and screenshot. The browser window is shared between conversations, its
+                    profile keeps logins in the Windclaw folder, and the agent can use any site you are signed in to.
+                  </small>
+                </span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="browser-headless" />
+                <span>
+                  <strong>Run browser headless</strong>
+                  <small>
+                    Run the automation browser without a visible window. Applies to new launches; sign-ins still persist.
+                  </small>
+                </span>
+              </label>
               <div class="field narrow">
-                <label for="max-steps">Maximum tool steps per turn</label>
-                <input id="max-steps" type="number" min="1" max="40" step="1" />
-                <p class="hint">Each model round counts as one step. Default is 10.</p>
+                <label for="shell-timeout">Shell command timeout (seconds)</label>
+                <input id="shell-timeout" type="number" min="10" max="3600" step="10" />
+                <p class="hint">
+                  Default time limit for each shell command. Default 600 (10 minutes); the agent can ask for
+                  less or up to 3600 (1 hour).
+                </p>
+              </div>
+              <div class="field">
+                <label for="system-identity">Agent identity</label>
+                <textarea
+                  id="system-identity"
+                  rows="3"
+                  placeholder="You are Windclaw, a helpful AI agent running locally on the user's computer."
+                ></textarea>
+                <p class="hint">The first line of the agent's system prompt. Leave empty for the default.</p>
               </div>
               <div class="field">
                 <label for="system-extra">Extra system instructions</label>
@@ -243,6 +379,50 @@
                 ></textarea>
               </div>
               <p class="hint" id="readonly-note"></p>
+            </section>
+
+            <section class="tab-panel" data-panel="qqbot">
+              <div class="panel-intro">
+                <h3>QQ bot</h3>
+                <p>
+                  Connect Windclaw to a QQ open-platform bot (q.qq.com). Messages that @mention the bot in a group,
+                  or arrive by private chat, are answered by the agent. Each QQ chat keeps its own conversation.
+                </p>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" id="qqbot-enabled" />
+                <span>
+                  <strong>Connect the bot</strong>
+                  <small>
+                    Starts the gateway while Windclaw runs. Requires App ID and App Secret below.
+                  </small>
+                </span>
+              </label>
+              <div class="field">
+                <label for="qqbot-app-id">App ID</label>
+                <input id="qqbot-app-id" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label for="qqbot-app-secret">App Secret</label>
+                <input id="qqbot-app-secret" type="password" autocomplete="off" placeholder="Not set" />
+                <div class="field-row">
+                  <p class="hint" id="qqbot-secret-hint"></p>
+                  <button type="button" class="link danger hidden" id="qqbot-clear-secret">Remove saved secret</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="qqbot-owner">Owner openid</label>
+                <input id="qqbot-owner" type="text" autocomplete="off" spellcheck="false" />
+                <p class="hint">
+                  The only user who can /approve or /deny the agent's requests to use folders outside its workspace.
+                  When empty, each sender's openid is printed in the server console (and the bot hints at it once in
+                  private chat) so you can copy it here.
+                </p>
+              </div>
+              <p class="hint">
+                Safety: QQ sessions share this machine. File and shell access outside the default workspace needs the
+                owner's /approve; the shell scan for outside paths is heuristic.
+              </p>
             </section>
           </div>
         </div>

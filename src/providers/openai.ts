@@ -1,12 +1,21 @@
 import type {
   ChatMessage,
   ProviderAdapter,
+  ProviderConfig,
+  ReasoningPart,
   SearchPart,
   TextPart,
   ToolCallPart,
 } from "../types.ts";
 import { isAbortError, joinUrl } from "../util.ts";
-import { networkError, parseToolArguments, readSse, responseError } from "./common.ts";
+import {
+  networkError,
+  parsePartialToolArguments,
+  parseToolArguments,
+  readSse,
+  responseError,
+  toolArgsPreviewDue,
+} from "./common.ts";
 
 interface OpenAiTextPart {
   type: "text";
@@ -29,12 +38,29 @@ interface OpenAiMessage {
   content: string | null | Array<OpenAiTextPart | OpenAiImagePart>;
   tool_calls?: OpenAiToolCall[];
   tool_call_id?: string;
+  reasoning_content?: string;
+}
+
+/**
+ * DeepSeek's thinking mode requires reasoning_content to be sent back with
+ * assistant turns, especially when a tool call follows.
+ */
+function replaysReasoning(provider: ProviderConfig, model: string): boolean {
+  const id = provider.id.toLowerCase();
+  const baseUrl = provider.baseUrl.toLowerCase();
+  const modelId = model.toLowerCase();
+  return (
+    id.includes("deepseek") ||
+    baseUrl.includes("deepseek") ||
+    modelId.includes("deepseek")
+  );
 }
 
 async function toOpenAiMessages(
   system: string,
   messages: ChatMessage[],
   loadImage: (mediaId: string) => Promise<{ data: string; mime: string }>,
+  includeReasoning: boolean,
 ): Promise<OpenAiMessage[]> {
   const output: OpenAiMessage[] = [{ role: "system", content: system }];
   for (const message of messages) {
@@ -65,9 +91,11 @@ async function toOpenAiMessages(
     }
     if (message.role === "assistant") {
       const texts: string[] = [];
+      const reasoning: string[] = [];
       const toolCalls: OpenAiToolCall[] = [];
       for (const part of message.parts) {
         if (part.type === "text") texts.push(part.text);
+        if (part.type === "reasoning") reasoning.push(part.text);
         if (part.type === "tool_call") {
           toolCalls.push({
             id: part.id,
@@ -84,6 +112,9 @@ async function toOpenAiMessages(
         role: "assistant",
         content: texts.join("\n\n").trim() || null,
       };
+      if (includeReasoning && reasoning.length > 0) {
+        entry.reasoning_content = reasoning.join("");
+      }
       if (toolCalls.length > 0) entry.tool_calls = toolCalls;
       output.push(entry);
       continue;
@@ -126,10 +157,19 @@ async function toOpenAiMessages(
   return output;
 }
 
-async function buildBody(request: Parameters<ProviderAdapter>[0], includeUsage: boolean): Promise<Record<string, unknown>> {
+async function buildBody(
+  request: Parameters<ProviderAdapter>[0],
+  includeUsage: boolean,
+  includeReasoning: boolean,
+): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = {
     model: request.model,
-    messages: await toOpenAiMessages(request.system, request.messages, request.loadImage),
+    messages: await toOpenAiMessages(
+      request.system,
+      request.messages,
+      request.loadImage,
+      includeReasoning,
+    ),
     stream: true,
   };
   if (request.tools.length > 0) {
@@ -158,13 +198,14 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
     headers["X-Title"] = "Windclaw";
   }
   const endpoint = joinUrl(request.provider.baseUrl, "chat/completions");
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5 * 60_000)]);
+  const includeReasoning = replaysReasoning(request.provider, request.model);
+  const signal = request.signal;
   const send = async (includeUsage: boolean): Promise<Response> => {
     try {
       return await fetch(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify(await buildBody(request, includeUsage)),
+        body: JSON.stringify(await buildBody(request, includeUsage, includeReasoning)),
         signal,
       });
     } catch (error) {
@@ -184,7 +225,11 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
   if (!response.body) throw new Error(`${request.provider.name} returned an empty stream.`);
 
   const textParts: string[] = [];
-  const toolCalls = new Map<number, { id: string; name: string; args: string }>();
+  let reasoningText = "";
+  const toolCalls = new Map<
+    number,
+    { id: string; name: string; args: string; previewAt: number }
+  >();
   let usage: { input?: number; output?: number } | undefined;
   let finishReason = "";
   let gotData = false;
@@ -221,6 +266,8 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
         | Array<{
             delta?: {
               content?: unknown;
+              reasoning_content?: unknown;
+              reasoning?: unknown;
               tool_calls?: Array<{
                 index?: number;
                 id?: string;
@@ -235,6 +282,16 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
       if (choice.finish_reason) finishReason = choice.finish_reason;
       const delta = choice.delta;
       if (!delta) continue;
+      const reasoningChunk =
+        typeof delta.reasoning_content === "string" && delta.reasoning_content
+          ? delta.reasoning_content
+          : typeof delta.reasoning === "string" && delta.reasoning
+            ? delta.reasoning
+            : "";
+      if (reasoningChunk) {
+        reasoningText += reasoningChunk;
+        yield { type: "reasoning", text: reasoningChunk };
+      }
       if (typeof delta.content === "string" && delta.content) {
         textParts.push(delta.content);
         yield { type: "text", text: delta.content };
@@ -255,7 +312,7 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
       if (Array.isArray(delta.tool_calls)) {
         for (const call of delta.tool_calls) {
           const index = typeof call.index === "number" ? call.index : 0;
-          const existing = toolCalls.get(index) ?? { id: "", name: "", args: "" };
+          const existing = toolCalls.get(index) ?? { id: "", name: "", args: "", previewAt: 0 };
           if (typeof call.id === "string" && call.id) existing.id = call.id;
           if (typeof call.function?.name === "string" && call.function.name) {
             existing.name += call.function.name;
@@ -264,6 +321,23 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
             existing.args += call.function.arguments;
           }
           toolCalls.set(index, existing);
+          // Preview the arguments while the model is still generating them so
+          // the UI can show what is being written as it arrives. The call
+          // itself is still built from the complete arguments below.
+          if (
+            existing.name &&
+            existing.args &&
+            toolArgsPreviewDue(existing.previewAt, existing.args.length)
+          ) {
+            existing.previewAt = Date.now();
+            yield {
+              type: "tool_args",
+              index,
+              ...(existing.id ? { id: existing.id } : {}),
+              name: existing.name,
+              args: parsePartialToolArguments(existing.args),
+            };
+          }
         }
       }
     }
@@ -277,7 +351,8 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
     throw new Error(`${request.provider.name} returned an empty response.`);
   }
 
-  const parts: Array<TextPart | ToolCallPart | SearchPart> = [];
+  const parts: Array<ReasoningPart | TextPart | ToolCallPart | SearchPart> = [];
+  if (reasoningText.trim()) parts.push({ type: "reasoning", text: reasoningText });
   const text = textParts.join("").trim();
   if (text) parts.push({ type: "text", text });
 

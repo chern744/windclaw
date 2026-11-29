@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { MediaStore } from "../src/storage.ts";
+import { answerAsk } from "../src/asks.ts";
+import { stopAllBackgroundJobs } from "../src/background.ts";
 import { createTools, findTool, summarizeToolInput, type ToolDef } from "../src/tools.ts";
 
 interface Fixture {
@@ -37,6 +39,10 @@ function toolsFor(
   return createTools({
     workspace: fix.workspace,
     allowWrite: true,
+    allowShell: true,
+    allowBrowser: false,
+    browserHeadless: false,
+    shellTimeoutSeconds: 600,
     supportsImages: true,
     search: { backend: "none" },
     media: fix.media,
@@ -100,11 +106,11 @@ test("read rejects paths outside the workspace", async () => {
   }
 });
 
-test("read-only mode omits write and edit", () => {
+test("read-only mode omits write and edit but can still ask", () => {
   const fix = fixture();
   try {
-    const names = toolsFor(fix, { allowWrite: false }).map((item) => item.name);
-    assert.deepEqual(names, ["read", "ls", "grep"]);
+    const names = toolsFor(fix, { allowWrite: false, allowShell: false }).map((item) => item.name);
+    assert.deepEqual(names, ["read", "ls", "grep", "ask_user"]);
   } finally {
     fix.cleanup();
   }
@@ -153,6 +159,65 @@ test("write replaces an existing file", async () => {
     const outcome = await run(toolsFor(fix), "write", { path: "replace.txt", content: "new\n" });
     assert.match(outcome.content, /Rewrote replace\.txt/);
     assert.equal(fs.readFileSync(path.join(fix.workspace, "replace.txt"), "utf8"), "new\n");
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("write keeps its body for display without replaying output", async () => {
+  const fix = fixture();
+  try {
+    const tools = toolsFor(fix);
+    const write = tool(tools, "write");
+    // The body reaches the UI live, through tool_args previews while the model
+    // is still generating it, so the tool itself does not replay it.
+    assert.notEqual(write.stream, true);
+    const content = `${"line of text\n".repeat(60)}tail`;
+    const chunks: string[] = [];
+    const outcome = await write.run(
+      { path: "streamed.txt", content },
+      {
+        signal: new AbortController().signal,
+        onOutput: (_target, text) => chunks.push(text),
+      },
+    );
+    assert.equal(chunks.length, 0, "write should not emit tool output");
+    assert.equal(outcome.display, content, "display body should be kept for the card");
+    assert.match(outcome.content, /Created streamed\.txt/);
+    // The model-facing content stays a short summary, not the file body.
+    assert.ok(!outcome.content.includes("line of text"));
+    assert.equal(fs.readFileSync(path.join(fix.workspace, "streamed.txt"), "utf8"), content);
+
+    const edit = tool(tools, "edit");
+    assert.notEqual(edit.stream, true);
+    fs.writeFileSync(path.join(fix.workspace, "edit-stream.txt"), "alpha beta\n");
+    const editChunks: string[] = [];
+    const edited = await edit.run(
+      { path: "edit-stream.txt", oldString: "alpha", newString: "gamma" },
+      {
+        signal: new AbortController().signal,
+        onOutput: (_target, text) => editChunks.push(text),
+      },
+    );
+    assert.equal(editChunks.length, 0, "edit should not stream");
+    assert.equal(edited.display, undefined, "edit should not set a display body");
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("write caps the display body for very large files", async () => {
+  const fix = fixture();
+  try {
+    const content = "x".repeat(70_000);
+    const outcome = await tool(toolsFor(fix), "write").run(
+      { path: "big.txt", content },
+      signal(),
+    );
+    assert.ok(outcome.display?.startsWith("x".repeat(1_000)));
+    assert.ok(outcome.display?.endsWith("\n… [truncated for display]"));
+    assert.ok((outcome.display?.length ?? 0) < content.length);
+    assert.equal(fs.readFileSync(path.join(fix.workspace, "big.txt"), "utf8").length, content.length);
   } finally {
     fix.cleanup();
   }
@@ -280,6 +345,153 @@ test("grep finds matches with glob filters and literal mode", async () => {
   }
 });
 
+test("shell runs commands, honors cwd, and reports failures", async () => {
+  const fix = fixture();
+  try {
+    const tools = toolsFor(fix);
+    const ok = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "console.log('shell-ok')"`,
+    });
+    assert.equal(ok.isError, false);
+    assert.match(ok.content, /shell-ok/);
+    assert.match(ok.summary, /^ok · /);
+
+    const unicode = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "console.log('你好')"`,
+    });
+    assert.equal(unicode.isError, false);
+    assert.match(unicode.content, /你好/);
+
+    fs.mkdirSync(path.join(fix.workspace, "sub"));
+    fs.writeFileSync(path.join(fix.workspace, "sub", "marker.txt"), "x");
+    const listed = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "console.log(require('fs').readdirSync('.').join(','))"`,
+      cwd: "sub",
+    });
+    assert.equal(listed.isError, false);
+    assert.match(listed.content, /marker\.txt/);
+    assert.match(listed.content, /# in sub/);
+
+    const failed = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "process.exit(3)"`,
+    });
+    assert.equal(failed.isError, true);
+    assert.match(failed.content, /exit 3/);
+
+    await assert.rejects(
+      tool(tools, "shell").run({ command: "echo hi", cwd: "../outside" }, signal()),
+      /outside the workspace/,
+    );
+    await assert.rejects(
+      tool(tools, "shell").run({ command: "" }, signal()),
+      /must not be empty/,
+    );
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("shell timeouts terminate the command", async () => {
+  const fix = fixture();
+  try {
+    const outcome = await run(toolsFor(fix), "shell", {
+      command: `"${process.execPath}" -e "setTimeout(()=>{}, 5000)"`,
+      timeoutSeconds: 1,
+    });
+    assert.equal(outcome.isError, true);
+    assert.match(outcome.content, /Timed out after 1 second/);
+    assert.match(outcome.summary, /timeout 1s/);
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("shell uses the configured default timeout", async () => {
+  const fix = fixture();
+  try {
+    const outcome = await run(toolsFor(fix, { shellTimeoutSeconds: 1 }), "shell", {
+      command: `"${process.execPath}" -e "setTimeout(()=>{}, 5000)"`,
+    });
+    assert.equal(outcome.isError, true);
+    assert.match(outcome.content, /Timed out after 1 second/);
+    assert.match(outcome.summary, /timeout 1s/);
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("background shell jobs report output and exit codes", async () => {
+  const fix = fixture();
+  try {
+    const tools = toolsFor(fix);
+    const started = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "console.log('bg-out'); console.error('bg-err'); setTimeout(() => process.exit(3), 60)"`,
+      background: true,
+    });
+    assert.equal(started.isError, false);
+    assert.match(started.content, /Started background job/);
+    const id = /job ([a-f0-9]{16})/.exec(started.content)?.[1];
+    assert.ok(id, "the tool should return a job id");
+
+    const status = await run(tools, "shell_status", { id, waitSeconds: 20 });
+    assert.match(status.content, /exit 3/);
+    assert.match(status.content, /bg-out/);
+    assert.match(status.content, /bg-err/);
+    assert.ok(status.content.includes(fix.workspace), "status should show the cwd");
+    assert.doesNotMatch(status.summary, /running/);
+
+    const again = await run(tools, "shell_status", { id });
+    assert.match(again.content, /No new output/);
+  } finally {
+    stopAllBackgroundJobs();
+    fix.cleanup();
+  }
+});
+
+test("background jobs are workspace-scoped and can be stopped", async () => {
+  const fix = fixture();
+  try {
+    const tools = toolsFor(fix);
+    const started = await run(tools, "shell", {
+      command: `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`,
+      background: true,
+    });
+    const id = /job ([a-f0-9]{16})/.exec(started.content)?.[1];
+    assert.ok(id);
+
+    const list = await run(tools, "shell_status", {});
+    assert.match(list.content, new RegExp(id));
+
+    const other = toolsFor(fix, { workspace: fix.outside });
+    const denied = await run(other, "shell_status", { id });
+    assert.equal(denied.isError, true);
+    assert.match(denied.content, /No background job/);
+    const deniedStop = await run(other, "shell_stop", { id });
+    assert.equal(deniedStop.isError, true);
+
+    const stopped = await run(tools, "shell_stop", { id });
+    assert.match(stopped.content, /Stopped background job/);
+    const status = await run(tools, "shell_status", { id });
+    assert.doesNotMatch(status.content, /: running/);
+  } finally {
+    stopAllBackgroundJobs();
+    fix.cleanup();
+  }
+});
+
+test("shell is omitted when disabled but available without file writes", () => {
+  const fix = fixture();
+  try {
+    const noShell = toolsFor(fix, { allowShell: false }).map((item) => item.name);
+    assert.equal(noShell.includes("shell"), false);
+    const readOnlyFiles = toolsFor(fix, { allowWrite: false }).map((item) => item.name);
+    assert.equal(readOnlyFiles.includes("shell"), true);
+    assert.equal(readOnlyFiles.includes("write"), false);
+  } finally {
+    fix.cleanup();
+  }
+});
+
 test("read attaches images as media when vision is supported", async () => {
   const fix = fixture();
   try {
@@ -311,5 +523,108 @@ test("summarizeToolInput formats common tool calls", () => {
   assert.equal(summarizeToolInput("grep", { pattern: "foo" }), "grep foo");
   assert.equal(summarizeToolInput("web_search", { query: "news" }), "search “news”");
   assert.equal(summarizeToolInput("fetch_url", { url: "https://x.test" }), "fetch https://x.test");
+  assert.equal(summarizeToolInput("shell", { command: "npm test" }), "shell npm test");
+  assert.equal(
+    summarizeToolInput("shell", { command: "npm run render", background: true }),
+    "shell npm run render (background)",
+  );
+  assert.equal(summarizeToolInput("shell_status", { id: "abc123" }), "shell status abc123");
+  assert.equal(summarizeToolInput("shell_status", {}), "background shells");
+  assert.equal(summarizeToolInput("shell_stop", { id: "abc123" }), "stop shell abc123");
+  assert.equal(summarizeToolInput("ask_user", { question: "Which one?" }), "ask Which one?");
+  assert.equal(summarizeToolInput("ask_user", {}), "ask user");
   assert.equal(summarizeToolInput("mystery", null), "mystery");
+});
+
+test("browser tools follow the allowBrowser gate", () => {
+  const fix = fixture();
+  try {
+    const enabled = toolsFor(fix, { allowBrowser: true, browserHeadless: false });
+    const disabled = toolsFor(fix, { allowBrowser: false });
+    const names = (tools: ToolDef[]) => tools.map((tool) => tool.name);
+    for (const name of [
+      "browser_navigate",
+      "browser_snapshot",
+      "browser_click",
+      "browser_type",
+      "browser_key",
+      "browser_screenshot",
+      "browser_evaluate",
+    ]) {
+      assert.ok(names(enabled).includes(name), `expected ${name} when allowBrowser is on`);
+      assert.ok(!names(disabled).includes(name), `expected no ${name} when allowBrowser is off`);
+    }
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("summarizeToolInput formats browser tool calls", () => {
+  assert.equal(
+    summarizeToolInput("browser_navigate", { url: "https://example.test/page" }),
+    "open https://example.test/page",
+  );
+  assert.equal(summarizeToolInput("browser_snapshot", {}), "read page");
+  assert.equal(summarizeToolInput("browser_click", { ref: 4 }), "click [4]");
+  assert.equal(
+    summarizeToolInput("browser_type", { ref: 2, text: "hello world", submit: true }),
+    'type "hello world" → [2] + Enter',
+  );
+  assert.equal(summarizeToolInput("browser_key", { key: "Escape" }), "key Escape");
+  assert.equal(summarizeToolInput("browser_screenshot", {}), "screenshot");
+  assert.equal(summarizeToolInput("browser_screenshot", { fullPage: true }), "screenshot full page");
+  assert.equal(
+    summarizeToolInput("browser_evaluate", { expression: "document.title" }),
+    "eval document.title",
+  );
+});
+
+test("ask_user waits for the user's reply and reports it", async () => {
+  const fix = fixture();
+  try {
+    const ask = tool(toolsFor(fix), "ask_user");
+    const pending = ask.run(
+      { question: "Which flavor?", choices: ["Vanilla", "Chocolate"] },
+      { signal: new AbortController().signal, callId: "call_ask1" },
+    );
+    assert.equal(answerAsk("call_ask1", "Vanilla"), true);
+    const outcome = await pending;
+    assert.equal(outcome.isError, undefined);
+    assert.equal(outcome.content, "Vanilla");
+    assert.equal(outcome.display, "Vanilla");
+    assert.equal(outcome.summary, "answered");
+    assert.equal(answerAsk("call_ask1", "again"), false, "the ask is consumed");
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("ask_user stops when the run is aborted and releases the ask", async () => {
+  const fix = fixture();
+  try {
+    const ask = tool(toolsFor(fix), "ask_user");
+    const controller = new AbortController();
+    const pending = ask.run(
+      { question: "Still there?" },
+      { signal: controller.signal, callId: "call_ask2" },
+    );
+    controller.abort();
+    const outcome = await pending;
+    assert.equal(outcome.isError, true);
+    assert.equal(answerAsk("call_ask2", "late"), false, "cancelled asks are removed");
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("ask_user rejects an empty question", async () => {
+  const fix = fixture();
+  try {
+    await assert.rejects(
+      tool(toolsFor(fix), "ask_user").run({ question: "   " }, signal()),
+      /must not be empty/,
+    );
+  } finally {
+    fix.cleanup();
+  }
 });

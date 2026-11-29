@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   ProviderAdapter,
   ProviderEvent,
+  ReasoningPart,
   SearchPart,
   SearchResult,
   TextPart,
@@ -14,6 +15,7 @@ import { networkError, readSse, responseError } from "./common.ts";
 interface GeminiPart {
   text?: string;
   thought?: boolean;
+  thoughtSignature?: string;
   inlineData?: { mimeType: string; data: string };
   functionCall?: { name?: string; args?: Record<string, unknown> };
   functionResponse?: { name: string; response: Record<string, unknown> };
@@ -64,7 +66,7 @@ async function toGeminiContents(
         if (part.type === "text" && part.text.trim()) {
           parts.push({ text: part.text });
         } else if (part.type === "tool_call") {
-          parts.push({
+          const call: GeminiPart = {
             functionCall: {
               name: part.name,
               args:
@@ -72,7 +74,9 @@ async function toGeminiContents(
                   ? (part.args as Record<string, unknown>)
                   : {},
             },
-          });
+          };
+          if (part.thoughtSignature) call.thoughtSignature = part.thoughtSignature;
+          parts.push(call);
         }
       }
       push("model", parts);
@@ -152,6 +156,12 @@ export const googleAdapter: ProviderAdapter = async function* googleAdapter(requ
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: request.provider.maxTokens ?? 8192,
   };
+  // Thought summaries only arrive when requested via thinkingConfig; Gemini
+  // 1.5 predates the field and rejects it.
+  const thinkingBudget = request.thinking?.budgetTokens ?? 0;
+  if (thinkingBudget > 0 && !/^gemini-1\.5/i.test(modelId)) {
+    generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget };
+  }
   const tools: Array<Record<string, unknown>> = [];
   if (request.tools.length > 0) {
     tools.push({
@@ -188,7 +198,7 @@ export const googleAdapter: ProviderAdapter = async function* googleAdapter(requ
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5 * 60_000)]),
+      signal: request.signal,
     });
   } catch (error) {
     if (isAbortError(error)) throw error;
@@ -198,6 +208,7 @@ export const googleAdapter: ProviderAdapter = async function* googleAdapter(requ
   if (!response.body) throw new Error(`${request.provider.name} returned an empty stream.`);
 
   let text = "";
+  let reasoningText = "";
   let usage: Usage | undefined;
   let finishReason = "";
   let blockReason = "";
@@ -236,22 +247,34 @@ export const googleAdapter: ProviderAdapter = async function* googleAdapter(requ
     if (!candidate) return;
     if (candidate.finishReason) finishReason = candidate.finishReason;
     for (const part of candidate.content?.parts ?? []) {
-      if (typeof part.text === "string" && part.text && part.thought !== true) {
+      if (part.thought === true) {
+        if (typeof part.text === "string" && part.text) {
+          reasoningText += part.text;
+          yield { type: "reasoning", text: part.text };
+        }
+      } else if (typeof part.text === "string" && part.text) {
         text += part.text;
         yield { type: "text", text: part.text };
       }
       if (part.functionCall && typeof part.functionCall.name === "string") {
         callCounter += 1;
+        const callArgs: Record<string, unknown> =
+          part.functionCall.args && typeof part.functionCall.args === "object"
+            ? part.functionCall.args
+            : {};
         const call: ToolCallPart = {
           type: "tool_call",
           id: `gemini_${Date.now()}_${callCounter}_${randomId(2)}`,
           name: part.functionCall.name,
-          args:
-            part.functionCall.args && typeof part.functionCall.args === "object"
-              ? part.functionCall.args
-              : {},
+          args: callArgs,
         };
+        if (typeof part.thoughtSignature === "string" && part.thoughtSignature) {
+          call.thoughtSignature = part.thoughtSignature;
+        }
         toolCalls.push(call);
+        // Gemini delivers call arguments whole rather than as JSON deltas;
+        // emit one snapshot so the UI can preview the call mid-stream.
+        yield { type: "tool_args", index: callCounter, id: call.id, name: call.name, args: callArgs };
       }
     }
     const grounding = candidate.groundingMetadata;
@@ -321,7 +344,8 @@ export const googleAdapter: ProviderAdapter = async function* googleAdapter(requ
     throw new Error(`Gemini blocked the response (${blockReason}). Try rephrasing the request.`);
   }
 
-  const parts: Array<TextPart | SearchPart | ToolCallPart> = [];
+  const parts: Array<ReasoningPart | TextPart | SearchPart | ToolCallPart> = [];
+  if (reasoningText.trim()) parts.push({ type: "reasoning", text: reasoningText });
   if (text.trim()) parts.push({ type: "text", text: text.trim() });
   if (queries.length > 0 || sources.size > 0) {
     const searchPart: SearchPart = {

@@ -13,10 +13,15 @@ const state = {
   sessionId: null,
   session: null,
   sessionMeta: null,
+  pendingWorkspace: "",
+  pendingAgentSettings: null,
+  lastInputTokens: 0,
   busy: false,
   controller: null,
   stopRequested: false,
   live: null,
+  /** Sessions with a turn running anywhere (QQ bot or another page). */
+  runningSessions: new Set(),
   attachments: [],
   autoScroll: true,
   settings: null,
@@ -54,6 +59,8 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13.5a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.5 1.5" /><path d="M14 10.5a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1.5-1.5" /></svg>',
   wrench:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6.5a4 4 0 0 0-5 5L4 17l3 3 5.5-5.5a4 4 0 0 0 5-5l-2.5 2.5-2.5-2.5z" /></svg>',
+  terminal:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4" /></svg>',
   compass:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M15.5 8.5l-2 5-5 2 2-5z" /></svg>',
   spark:
@@ -62,6 +69,12 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="8" width="10" height="11" rx="4" /><path d="M9 8V6a3 3 0 0 1 6 0v2M4 11h3M17 11h3M4 16h3M17 16h3" /></svg>',
   book:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21z" /><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" /></svg>',
+  revert:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L4 12l5 5" /><path d="M4 12h10.5a5.5 5.5 0 0 1 0 11H10" /></svg>',
+  ask:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H12l-4.5 4.5V16H6.5A2.5 2.5 0 0 1 4 13.5z" /><path d="M8 8.5h8M8 11.5h5" /></svg>',
+  shield:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z" /><path d="M12 8v4M12 15h.01" /></svg>',
 };
 
 const SUGGESTIONS = [
@@ -126,6 +139,17 @@ function writeStorage(key, value) {
   } catch {
     // Storage can be unavailable in private windows; preferences are optional.
   }
+}
+
+/** Generate a 16-character hex id, matching the server's randomId(8) format. */
+function newMessageId() {
+  const bytes = new Uint8Array(8);
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function readSelection() {
@@ -243,6 +267,15 @@ function prettyToolName(name) {
     grep: "Grep",
     web_search: "Web search",
     fetch_url: "Fetch URL",
+    shell: "Shell",
+    browser_navigate: "Open page",
+    browser_snapshot: "Read page",
+    browser_click: "Click",
+    browser_type: "Type",
+    browser_key: "Press key",
+    browser_screenshot: "Screenshot",
+    browser_evaluate: "Evaluate",
+    ask_user: "Ask user",
   };
   if (labels[name]) return labels[name];
   const text = String(name || "tool").replace(/_/g, " ");
@@ -256,6 +289,9 @@ function toolIcon(name) {
   if (name === "grep") return ICONS.search;
   if (name === "web_search") return ICONS.globe;
   if (name === "fetch_url") return ICONS.link;
+  if (name === "shell") return ICONS.terminal;
+  if (name.startsWith("browser_")) return ICONS.compass;
+  if (name === "ask_user") return ICONS.ask;
   return ICONS.wrench;
 }
 
@@ -265,12 +301,66 @@ function toolTitle(name, args) {
   if (name === "read" || name === "write" || name === "edit") {
     return filePath ? `${name} ${filePath}` : name;
   }
+  if (name.startsWith("browser_")) {
+    return browserToolTitle(name, record);
+  }
+  if (name === "ask_user") {
+    const question = typeof record.question === "string" ? record.question.replace(/\s+/g, " ").trim() : "";
+    return question ? `ask ${truncate(question, 80)}` : "ask user";
+  }
   if (name === "ls") return `ls ${filePath || "."}`;
   if (name === "grep") return typeof record.pattern === "string" ? `grep ${record.pattern}` : "grep";
   if (name === "web_search") {
     return typeof record.query === "string" ? `search “${record.query}”` : "web search";
   }
   if (name === "fetch_url") return typeof record.url === "string" ? `fetch ${record.url}` : "fetch";
+  if (name === "shell") {
+    const background = record.background === true ? " (background)" : "";
+    return typeof record.command === "string"
+      ? `shell ${truncate(record.command, 80)}${background}`
+      : `shell${background}`;
+  }
+  if (name === "shell_status") {
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    return id ? `shell status ${id}` : "background shells";
+  }
+  if (name === "shell_stop") {
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    return id ? `stop shell ${id}` : "stop shell";
+  }
+  if (name.startsWith("browser_")) return browserToolTitle(name, record);
+  return name;
+}
+
+function browserToolTitle(name, record) {
+  if (name === "browser_navigate") {
+    const url = typeof record.url === "string" ? record.url : "";
+    const newTab = record.newTab === true ? " (new tab)" : "";
+    return url ? `open ${truncate(url, 80)}${newTab}` : "open page";
+  }
+  if (name === "browser_snapshot") return "read page";
+  if (name === "browser_click") {
+    const ref = typeof record.ref === "number" ? Math.round(record.ref) : 0;
+    return ref ? `click [${ref}]` : "click";
+  }
+  if (name === "browser_type") {
+    const ref = typeof record.ref === "number" ? Math.round(record.ref) : 0;
+    const text = typeof record.text === "string" ? record.text : "";
+    const submit = record.submit === true ? " + Enter" : "";
+    const shown = text.length > 40 ? `${text.slice(0, 39)}…` : text;
+    return ref ? `type ${JSON.stringify(shown)} → [${ref}]${submit}` : "type";
+  }
+  if (name === "browser_key") {
+    return typeof record.key === "string" ? `key ${record.key}` : "key";
+  }
+  if (name === "browser_screenshot") {
+    return record.fullPage === true ? "screenshot full page" : "screenshot";
+  }
+  if (name === "browser_evaluate") {
+    const expression = typeof record.expression === "string" ? record.expression : "";
+    const shown = expression.replace(/\s+/g, " ").trim();
+    return shown ? `eval ${truncate(shown, 80)}` : "eval";
+  }
   return name;
 }
 
@@ -374,6 +464,7 @@ function cacheDom() {
   dom.modelProvider = $("model-provider");
   dom.modelName = $("model-name");
   dom.modelMenu = $("model-menu");
+  dom.pageTitle = $("page-title");
   dom.readonlyPill = $("readonly-pill");
   dom.searchPill = $("search-pill");
   dom.searchPillText = $("search-pill-text");
@@ -390,6 +481,7 @@ function cacheDom() {
   dom.sendBtn = $("send-btn");
   dom.stopBtn = $("stop-btn");
   dom.composerStatus = $("composer-status");
+  dom.contextUsage = $("context-usage");
   dom.settingsLayer = $("settings-layer");
   dom.settingsPath = $("settings-path");
   dom.settingsClose = $("settings-close");
@@ -412,12 +504,45 @@ function cacheDom() {
   dom.searchTestBtn = $("search-test-btn");
   dom.searchTestResult = $("search-test-result");
   dom.allowWrite = $("allow-write");
-  dom.maxSteps = $("max-steps");
+  dom.allowShell = $("allow-shell");
+  dom.allowBrowser = $("allow-browser");
+  dom.browserHeadless = $("browser-headless");
+  dom.qqbotEnabled = $("qqbot-enabled");
+  dom.qqbotAppId = $("qqbot-app-id");
+  dom.qqbotAppSecret = $("qqbot-app-secret");
+  dom.qqbotSecretHint = $("qqbot-secret-hint");
+  dom.qqbotClearSecret = $("qqbot-clear-secret");
+  dom.qqbotOwner = $("qqbot-owner");
+  dom.shellTimeout = $("shell-timeout");
+  dom.systemIdentity = $("system-identity");
   dom.systemExtra = $("system-extra");
   dom.readonlyNote = $("readonly-note");
   dom.workspaceInput = $("workspace-input");
   dom.workspaceApply = $("workspace-apply");
   dom.workspaceHint = $("workspace-hint");
+  dom.workspaceLayer = $("workspace-layer");
+  dom.workspaceModalTitle = $("workspace-modal-title");
+  dom.workspaceModalSubtitle = $("workspace-modal-subtitle");
+  dom.workspaceModalClose = $("workspace-modal-close");
+  dom.chatAllowWrite = $("chat-allow-write");
+  dom.chatAllowShell = $("chat-allow-shell");
+  dom.chatAllowBrowser = $("chat-allow-browser");
+  dom.chatShellTimeout = $("chat-shell-timeout");
+  dom.chatSystemIdentity = $("chat-system-identity");
+  dom.chatSystemExtra = $("chat-system-extra");
+  dom.chatWorkspaceInput = $("chat-workspace-input");
+  dom.chatWorkspaceBrowse = $("chat-workspace-browse");
+  dom.folderPicker = $("folder-picker");
+  dom.folderUp = $("folder-up");
+  dom.folderHome = $("folder-home");
+  dom.folderDrives = $("folder-drives");
+  dom.folderPickerPath = $("folder-picker-path");
+  dom.folderPickerList = $("folder-picker-list");
+  dom.chatWorkspaceHint = $("chat-workspace-hint");
+  dom.chatWorkspaceError = $("chat-workspace-error");
+  dom.chatWorkspaceDefault = $("chat-workspace-default");
+  dom.chatWorkspaceCancel = $("chat-workspace-cancel");
+  dom.chatWorkspaceApply = $("chat-workspace-apply");
   dom.saveState = $("save-state");
   dom.lightboxLayer = $("lightbox-layer");
   dom.lightboxImg = $("lightbox-img");
@@ -430,15 +555,23 @@ function applyBootstrap(data) {
   state.presets = Array.isArray(data.presets) ? data.presets : [];
   state.searchBackends = Array.isArray(data.searchBackends) ? data.searchBackends : [];
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  state.runningSessions = new Set(Array.isArray(data.running) ? data.running : []);
   state.config = {
     providers: Array.isArray(data.providers) ? data.providers : [],
     defaultProvider: data.defaultProvider,
     defaultModel: data.defaultModel,
     search: data.search ?? { backend: "duckduckgo", hasKey: false, maxResults: 5 },
     allowWrite: data.allowWrite !== false,
+    allowShell: data.allowShell !== false,
+    allowBrowser: data.allowBrowser !== false,
+    browserHeadless: data.browserHeadless === true,
+    qqbot: data.qqbot ?? null,
+    shellTimeoutSeconds: typeof data.shellTimeoutSeconds === "number" ? data.shellTimeoutSeconds : 600,
     maxSteps: typeof data.maxSteps === "number" ? data.maxSteps : 10,
     systemPromptExtra: data.systemPromptExtra,
+    systemIdentity: data.systemIdentity,
   };
+  state.pendingWorkspace = typeof data.workspace === "string" ? data.workspace : "";
 }
 
 function applyConfigSummary(summary) {
@@ -448,8 +581,15 @@ function applyConfigSummary(summary) {
     defaultModel: summary.defaultModel,
     search: summary.search ?? state.config?.search ?? { backend: "duckduckgo", hasKey: false, maxResults: 5 },
     allowWrite: summary.allowWrite !== false,
+    allowShell: summary.allowShell !== false,
+    allowBrowser: summary.allowBrowser !== false,
+    browserHeadless: summary.browserHeadless === true,
+    qqbot: summary.qqbot ?? null,
+    shellTimeoutSeconds:
+      typeof summary.shellTimeoutSeconds === "number" ? summary.shellTimeoutSeconds : 600,
     maxSteps: typeof summary.maxSteps === "number" ? summary.maxSteps : 10,
     systemPromptExtra: summary.systemPromptExtra,
+    systemIdentity: summary.systemIdentity,
   };
   if (state.boot) {
     state.boot.defaultProvider = summary.defaultProvider;
@@ -482,14 +622,21 @@ function restoreSelection() {
   persistSelection();
 }
 
-function displayWorkspace() {
-  const workspace = state.boot?.workspace ?? "";
+function currentWorkspace() {
+  if (state.sessionMeta?.workspace) return state.sessionMeta.workspace;
+  if (state.session?.workspace) return state.session.workspace;
+  if (state.sessionId) return state.boot?.workspace ?? "";
+  return state.pendingWorkspace || state.boot?.workspace || "";
+}
+
+function displayWorkspace(value = currentWorkspace()) {
+  const workspace = value ?? "";
   const home = state.boot?.home ?? "";
   if (!workspace || !home) return workspace;
   const windowsPath = /^[a-zA-Z]:[\\/]/.test(workspace) || workspace.includes("\\");
-  const strip = (value) => value.replace(/[\\/]+$/, "");
-  const normalize = (value) => {
-    const trimmed = strip(value);
+  const strip = (input) => input.replace(/[\\/]+$/, "");
+  const normalize = (input) => {
+    const trimmed = strip(input);
     return windowsPath ? trimmed.toLowerCase() : trimmed;
   };
   const target = normalize(workspace);
@@ -499,6 +646,15 @@ function displayWorkspace() {
     return `~${workspace.slice(strip(home).length)}`;
   }
   return workspace;
+}
+
+function renderWorkspace() {
+  const workspace = currentWorkspace();
+  const isSession = Boolean(state.sessionId);
+  dom.workspacePath.textContent = displayWorkspace(workspace);
+  dom.workspace.title = workspace
+    ? `${workspace} — ${isSession ? "this chat's workspace" : "default for new chats"}; click to change`
+    : "Change workspace";
 }
 
 function updateModelDisplay() {
@@ -523,11 +679,81 @@ function updateModelDisplay() {
   document.title = state.sessionMeta?.title && state.sessionMeta.title !== "New chat"
     ? `${state.sessionMeta.title} · Windclaw`
     : "Windclaw";
+  if (!dom.pageTitle) dom.pageTitle = $("#page-title");
+  dom.pageTitle.textContent = state.sessionMeta?.title || "Windclaw";
+  updateContextUsage();
+}
+
+function compactTokenCount(value) {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (value >= 1_000) {
+    const digits = value >= 10_000 ? 0 : 1;
+    return `${(value / 1_000).toFixed(digits).replace(/\.0$/, "")}k`;
+  }
+  return String(Math.round(value));
+}
+
+function lastInputUsage(messages) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const input = messages[index]?.usage?.input;
+    if (typeof input === "number" && input > 0) return input;
+  }
+  return 0;
+}
+
+function updateContextUsage() {
+  const el = dom.contextUsage;
+  if (!el) return;
+  const fill = qs(".context-bar-fill", el);
+  const label = qs(".context-label", el);
+  const used = state.lastInputTokens ?? 0;
+  const provider = currentProvider();
+  const info = Array.isArray(provider?.models)
+    ? provider.models.find((item) => item.id === state.model)
+    : null;
+  const reported =
+    info && typeof info.contextWindow === "number" && info.contextWindow > 0
+      ? info.contextWindow
+      : 0;
+  // Match the backend, which assumes 128k when a provider does not report a window.
+  const window = reported || 128_000;
+
+  if (!used) {
+    el.classList.remove("visible", "danger");
+    if (fill) fill.style.width = "0%";
+    if (label) label.textContent = "";
+    el.title = "";
+    el.setAttribute("aria-label", "Context usage");
+    return;
+  }
+
+  const ratio = used / window;
+  const percent = Math.round(ratio * 100);
+  const danger = ratio > 0.9;
+  el.classList.add("visible");
+  el.classList.toggle("danger", danger);
+  if (fill) {
+    fill.style.width = `${Math.min(100, Math.max(0, ratio * 100))}%`;
+  }
+  if (label) {
+    label.textContent = `ctx ${compactTokenCount(used)} / ${compactTokenCount(window)}`;
+  }
+  const summary =
+    `Last request used ${formatNumber(used)} prompt tokens` +
+    ` of ${formatNumber(window)} (${percent}%)` +
+    (reported ? "" : " — the model does not report a context window, so 128k is assumed") +
+    ". Older messages are summarized automatically when the context fills.";
+  el.title = summary;
+  el.setAttribute("aria-label", summary);
 }
 
 function updatePills() {
   const provider = currentProvider();
-  const writesOff = state.fatal || state.boot?.readOnly || state.config?.allowWrite === false;
+  const writesOff =
+    state.fatal ||
+    state.boot?.readOnly ||
+    state.config?.allowWrite === false ||
+    effectiveAgentSettings().allowWrite === false;
   dom.readonlyPill.classList.toggle("hidden", !writesOff);
 
   let searchText = "Search off";
@@ -591,7 +817,6 @@ function setBusy(value) {
   updateAttachState();
   updateSendState();
   updateComposerStatus();
-  if (state.settings && dom.workspaceApply) dom.workspaceApply.disabled = value;
 }
 
 function updateTopbar() {
@@ -613,6 +838,25 @@ function applySelection(providerId, model, options = {}) {
     }).catch(() => {
       // Preference persistence is best-effort.
     });
+    if (state.sessionId && state.model) {
+      // The open conversation keeps the pick too: without a sent message its
+      // stored model would otherwise win again when it is reopened.
+      if (state.session) {
+        state.session.providerId = state.providerId;
+        state.session.model = state.model;
+      }
+      if (state.sessionMeta) {
+        state.sessionMeta.providerId = state.providerId;
+        state.sessionMeta.model = state.model;
+        upsertSessionMeta(state.sessionMeta);
+      }
+      apiRequest(`/api/sessions/${encodeURIComponent(state.sessionId)}`, {
+        method: "PATCH",
+        body: { providerId: state.providerId, model: state.model },
+      }).catch(() => {
+        // Refused while a response is running; the next message saves it.
+      });
+    }
   }
 }
 
@@ -637,7 +881,14 @@ function reconcileSelection() {
 
 function showFatal(message) {
   state.fatal = true;
-  state.config = { providers: [], search: { backend: "none", hasKey: false, maxResults: 5 }, allowWrite: false, maxSteps: 10 };
+  state.config = {
+    providers: [],
+    search: { backend: "none", hasKey: false, maxResults: 5 },
+    allowWrite: false,
+    allowShell: false,
+    shellTimeoutSeconds: 600,
+    maxSteps: 10,
+  };
   updateTopbar();
   dom.input.disabled = true;
   dom.input.placeholder = "Windclaw could not reach its local server.";
@@ -658,6 +909,33 @@ function showFatal(message) {
 async function init() {
   cacheDom();
   bindEvents();
+  // Sessions changed outside this tab's own chat stream (QQ bot turns) arrive
+  // on a broadcast channel and merge into the sidebar.
+  const sessionEvents = new EventSource("/api/session-events");
+  sessionEvents.addEventListener("session", (event) => {
+    try {
+      const meta = JSON.parse(event.data);
+      if (meta && typeof meta.id === "string") upsertSessionMeta(meta);
+    } catch {
+      // Malformed broadcast; the next bootstrap refreshes anyway.
+    }
+  });
+  // Live progress from a turn this page did not start: a QQ bot message, or
+  // the same conversation after a refresh.
+  sessionEvents.addEventListener("agent", (event) => {
+    try {
+      handleRemoteAgentEvent(JSON.parse(event.data));
+    } catch {
+      // Malformed progress frame; the next session load catches up.
+    }
+  });
+  sessionEvents.addEventListener("turn", (event) => {
+    try {
+      handleRemoteTurn(JSON.parse(event.data));
+    } catch {
+      // Malformed turn frame.
+    }
+  });
   try {
     const data = await apiRequest("/api/bootstrap");
     applyBootstrap(data);
@@ -667,8 +945,7 @@ async function init() {
   }
 
   dom.brandVersion.textContent = state.boot.version ? `v${state.boot.version}` : "";
-  dom.workspacePath.textContent = displayWorkspace();
-  dom.workspace.title = state.boot.workspace ? `${state.boot.workspace} — click to change` : "Change workspace";
+  renderWorkspace();
   dom.settingsPath.textContent = state.boot.configPath || "";
   dom.input.placeholder = "Ask Windclaw to build, debug, or research something…";
 
@@ -765,6 +1042,9 @@ async function openSession(id) {
 
   state.session = session;
   state.sessionId = session.id;
+  state.lastInputTokens = lastInputUsage(
+    Array.isArray(session.messages) ? session.messages : [],
+  );
   state.sessionMeta =
     state.sessions.find((item) => item.id === session.id) ?? {
       id: session.id,
@@ -789,9 +1069,16 @@ async function openSession(id) {
   }
 
   upsertSessionMeta(state.sessionMeta);
+  renderWorkspace();
   renderSessionMessages(session);
   closeSidebar();
   updateTopbar();
+  // Reopened while its turn is still running elsewhere: show progress and a
+  // working stop button instead of a quiet conversation.
+  if (state.runningSessions.has(session.id)) {
+    startLive();
+    setBusy(true);
+  }
   dom.input.focus();
 }
 
@@ -819,6 +1106,65 @@ async function deleteSession(id) {
   toast("Conversation deleted.");
 }
 
+async function revertToMessage(messageId) {
+  if (!state.sessionId) return;
+  if (state.busy) {
+    toast("Stop the current response before reverting this conversation.", "warn");
+    return;
+  }
+  let data;
+  try {
+    data = await apiRequest(
+      `/api/sessions/${encodeURIComponent(state.sessionId)}/revert`,
+      { method: "POST", body: { messageId } },
+    );
+  } catch (error) {
+    toast(`Could not revert the conversation: ${error.message}`, "error");
+    return;
+  }
+  const session = data.session;
+  if (!session || typeof session !== "object") {
+    toast("The conversation could not be reverted.", "error");
+    return;
+  }
+
+  state.session = session;
+  state.sessionId = session.id;
+  state.lastInputTokens = lastInputUsage(
+    Array.isArray(session.messages) ? session.messages : [],
+  );
+  if (data.meta && typeof data.meta === "object") upsertSessionMeta(data.meta);
+  renderSessionMessages(session);
+
+  // Put the removed turn back in the composer so it can be edited and resent.
+  const removed = data.removed;
+  const parts = removed && Array.isArray(removed.parts) ? removed.parts : [];
+  const text = parts
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n\n");
+  const images = parts.filter((part) => part.type === "image" && part.mediaId);
+  dom.input.value = text;
+  state.attachments = images.map((image) => ({
+    key:
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    name: image.name || "image",
+    dataUrl: `/api/media/${encodeURIComponent(image.mediaId)}`,
+    mediaId: image.mediaId,
+    mime: image.mime,
+    status: "ready",
+  }));
+  renderAttachments();
+  resizeInput();
+  updateSendState();
+  updateTopbar();
+  dom.input.focus();
+  dom.input.setSelectionRange(text.length, text.length);
+  toast("Reverted. Edit the message and send it again.", "warn", 4200);
+}
+
 function newChat() {
   state.loadToken += 1;
   if (state.busy) {
@@ -835,6 +1181,9 @@ function newChat() {
   state.sessionId = null;
   state.session = null;
   state.sessionMeta = null;
+  state.pendingWorkspace = state.boot?.workspace ?? "";
+  state.pendingAgentSettings = null;
+  state.lastInputTokens = 0;
   state.autoScroll = true;
   writeStorage(STORAGE_LAST_SESSION, null);
   dom.messages.innerHTML = "";
@@ -842,6 +1191,7 @@ function newChat() {
   clearAttachments();
   resizeInput();
   renderSessions();
+  renderWorkspace();
   renderEmptyState();
   updateTopbar();
   document.title = "Windclaw";
@@ -877,7 +1227,7 @@ function renderEmptyState() {
   }
 
   const modelNote = !state.model
-    ? " Choose a model from the bar above."
+    ? " Choose a model in the message box below."
     : provider
       ? ` ${escapeHtml(provider.name)} is ready with <strong>${escapeHtml(state.model)}</strong>.`
       : "";
@@ -1328,6 +1678,8 @@ function buildSettingsDraft() {
       vision: provider.vision !== false,
       nativeSearch: provider.nativeSearch === true,
       maxTokens: typeof provider.maxTokens === "number" ? provider.maxTokens : undefined,
+      thinkingBudgetTokens:
+        typeof provider.thinkingBudgetTokens === "number" ? provider.thinkingBudgetTokens : undefined,
       hasKey: provider.hasKey === true,
       keyHint: provider.keyHint,
       keySource: provider.keySource || "none",
@@ -1345,8 +1697,22 @@ function buildSettingsDraft() {
       _clearKey: false,
     },
     allowWrite: config?.allowWrite !== false,
+    allowShell: config?.allowShell !== false,
+    allowBrowser: config?.allowBrowser !== false,
+    browserHeadless: config?.browserHeadless === true,
+    shellTimeoutSeconds: config?.shellTimeoutSeconds || 600,
     maxSteps: config?.maxSteps || 10,
     systemPromptExtra: config?.systemPromptExtra || "",
+    systemIdentity: config?.systemIdentity || "",
+    qqbot: {
+      appId: config?.qqbot?.appId ?? "",
+      appSecret: "",
+      hasSecret: config?.qqbot?.hasSecret === true,
+      secretHint: config?.qqbot?.secretHint,
+      owner: config?.qqbot?.owner ?? "",
+      enabled: config?.qqbot?.enabled === true,
+      _clearSecret: false,
+    },
   };
 }
 
@@ -1354,6 +1720,7 @@ function openSettings(tab) {
   if (state.fatal || !state.config) return;
   closeModelMenu();
   closeSidebar();
+  closeWorkspaceDialog();
   state.settings = buildSettingsDraft();
   state.settingsDirty = false;
   state.settingsTab = tab || state.settingsTab || "providers";
@@ -1387,7 +1754,7 @@ function renderSettings() {
 }
 
 function activateSettingsTab(tab) {
-  const valid = ["providers", "search", "agent"].includes(tab) ? tab : "providers";
+  const valid = ["providers", "search", "agent", "qqbot"].includes(tab) ? tab : "providers";
   state.settingsTab = valid;
   for (const button of qsa("button[data-tab]", dom.settingsTabs)) {
     button.classList.toggle("active", button.dataset.tab === valid);
@@ -1445,7 +1812,7 @@ function providerCardHtml(draft) {
         ? `<span class="model-chip more">+${draft.models.length - 14} more</span>`
         : "") +
       "</div>"
-    : '<p class="hint">No models cached yet. Fetch the list, or choose a custom model from the top bar.</p>';
+    : '<p class="hint">No models cached yet. Fetch the list, or choose a custom model from the model menu in the message box.</p>';
 
   const status = draft._fetchNote
     ? `<span class="fetch-status" data-status>${escapeHtml(draft._fetchNote)}</span>`
@@ -1470,6 +1837,7 @@ function providerCardHtml(draft) {
     '<div class="provider-grid">' +
     `<div class="field"><label>Base URL</label><input data-field="baseUrl" aria-label="Base URL" value="${escapeAttr(draft.baseUrl)}" placeholder="${escapeAttr(defaultBaseForKind(draft.kind))}" spellcheck="false" /></div>` +
     `<div class="field"><label>Max output tokens</label><input data-field="maxTokens" aria-label="Max output tokens" type="number" min="256" max="131072" step="1" value="${draft.maxTokens ?? ""}" placeholder="Default" /></div>` +
+    `<div class="field"><label>Thinking budget (tokens)</label><input data-field="thinkingBudgetTokens" aria-label="Thinking budget tokens" type="number" min="0" max="131072" step="1" value="${draft.thinkingBudgetTokens ?? ""}" placeholder="Off" /></div>` +
     "</div>" +
     '<div class="provider-full"><div class="field"><label>API key</label>' +
     `<input data-field="apiKey" aria-label="API key" type="password" value="" placeholder="${escapeAttr(keyPlaceholder)}" autocomplete="off" spellcheck="false" />` +
@@ -1564,16 +1932,33 @@ function updateSearchFields() {
   dom.clearSearchKey.textContent = draft.search._clearKey ? "Keep saved key" : "Remove saved key";
 }
 
+function renderQqbotSecretHint() {
+  const draft = state.settings;
+  if (!draft) return;
+  const hint = draft.qqbot._clearSecret
+    ? "The saved secret will be removed when you save."
+    : draft.qqbot.hasSecret
+      ? `Saved secret ${draft.qqbot.secretHint ?? ""}. Leave blank to keep it.`.replace(/\s+/g, " ").trim()
+      : "Required to connect.";
+  dom.qqbotSecretHint.textContent = hint;
+  dom.qqbotClearSecret.classList.toggle("hidden", !(draft.qqbot.hasSecret && !draft.qqbot._clearSecret));
+  dom.qqbotClearSecret.textContent = draft.qqbot._clearSecret ? "Keep saved secret" : "Remove saved secret";
+}
+
 function updateReadonlyNote() {
   if (!state.settings) return;
   const draft = state.settings;
   let text;
   if (state.boot?.readOnly) {
-    text = "This server was started read-only. File changes are disabled for the whole run.";
+    text = "This server was started read-only. File changes, shell commands, and browser automation are disabled for the whole run.";
+  } else if (!draft.allowWrite && !draft.allowShell) {
+    text = "File changes and shell commands are off. The agent can only read, list, and search.";
   } else if (!draft.allowWrite) {
-    text = "File changes are off. The agent can only read, list, and search the workspace.";
+    text = "File changes are off, but shell commands are enabled and can still modify files.";
+  } else if (!draft.allowShell) {
+    text = "Shell commands are off. The agent can read and edit files but cannot run terminal commands.";
   } else {
-    text = "File writes are enabled inside the workspace. Files inside .git are always protected.";
+    text = "File changes and shell commands are enabled inside the workspace. Files inside .git are always protected.";
   }
   dom.readonlyNote.textContent = text;
 }
@@ -1583,20 +1968,27 @@ function renderAgentSettings() {
   if (!draft) return;
   dom.allowWrite.checked = draft.allowWrite;
   dom.allowWrite.disabled = Boolean(state.boot?.readOnly);
-  dom.maxSteps.value = String(draft.maxSteps);
+  dom.allowShell.checked = draft.allowShell;
+  dom.allowShell.disabled = Boolean(state.boot?.readOnly);
+  dom.allowBrowser.checked = draft.allowBrowser;
+  dom.allowBrowser.disabled = Boolean(state.boot?.readOnly);
+  dom.browserHeadless.checked = draft.browserHeadless;
+  dom.qqbotEnabled.checked = draft.qqbot.enabled;
+  dom.qqbotAppId.value = draft.qqbot.appId;
+  dom.qqbotAppSecret.value = draft.qqbot.appSecret;
+  dom.qqbotOwner.value = draft.qqbot.owner;
+  renderQqbotSecretHint();
+  dom.shellTimeout.value = String(draft.shellTimeoutSeconds);
+  dom.systemIdentity.value = draft.systemIdentity;
   dom.systemExtra.value = draft.systemPromptExtra;
   dom.workspaceInput.value = state.boot?.workspace ?? "";
   dom.workspaceHint.textContent =
-    "The agent can only access files inside this folder. Changes apply to new messages and are remembered for future runs. Use ~ for your home folder.";
-  dom.workspaceApply.disabled = state.busy;
+    "New chats start in this folder. Each conversation keeps its own workspace, which you can change from the folder button in the sidebar. Use ~ for your home folder.";
+  dom.workspaceApply.disabled = false;
   updateReadonlyNote();
 }
 
 async function applyWorkspace() {
-  if (state.busy) {
-    toast("Stop the current response before changing the workspace.", "warn");
-    return;
-  }
   if (state.fatal) return;
   const value = dom.workspaceInput.value.trim();
   if (!value) {
@@ -1614,23 +2006,262 @@ async function applyWorkspace() {
     const nextWorkspace = typeof data.workspace === "string" ? data.workspace : value;
     const previous = state.boot?.workspace ?? "";
     state.boot.workspace = nextWorkspace;
+    if (!state.sessionId) state.pendingWorkspace = nextWorkspace;
     if (typeof data.home === "string") state.boot.home = data.home;
     dom.workspaceInput.value = nextWorkspace;
-    dom.workspacePath.textContent = displayWorkspace();
-    dom.workspace.title = `${nextWorkspace} — click to change`;
-    dom.workspaceHint.textContent =
-      "The agent can only access files inside this folder. Changes apply to new messages and are remembered for future runs. Use ~ for your home folder.";
+    renderWorkspace();
     renderEmptyState();
     if (nextWorkspace === previous) {
-      toast("Workspace is already set to this folder.");
+      toast("This is already the default workspace.");
+    } else if (state.sessionId) {
+      toast("Default workspace updated. This chat keeps its current folder.");
     } else {
-      toast("Workspace changed. New messages will use this folder.");
+      toast("Default workspace updated. New chats will use this folder.");
     }
   } catch (error) {
     toast(`Could not change the workspace: ${error.message}`, "error", 7000);
   } finally {
     dom.workspaceApply.disabled = false;
     dom.workspaceApply.textContent = "Use folder";
+  }
+}
+
+function isWorkspaceOpen() {
+  return !dom.workspaceLayer.classList.contains("hidden");
+}
+
+function closeWorkspaceDialog() {
+  dom.workspaceLayer.classList.add("hidden");
+  dom.chatWorkspaceError.textContent = "";
+  dom.chatWorkspaceApply.disabled = false;
+  dom.chatWorkspaceApply.textContent = "Save";
+  toggleFolderPicker(false);
+}
+
+function openWorkspaceDialog() {
+  if (state.fatal) return;
+  if (state.busy) {
+    toast("Stop the current response before changing this chat's settings.", "warn");
+    return;
+  }
+  const isSession = Boolean(state.sessionId);
+  dom.workspaceModalTitle.textContent = isSession ? "Chat settings" : "New chat settings";
+  dom.workspaceModalSubtitle.textContent = isSession
+    ? state.sessionMeta?.title || "This conversation"
+    : "Workspace and agent behavior for this chat.";
+  dom.chatWorkspaceInput.value = currentWorkspace();
+  dom.chatWorkspaceHint.textContent = isSession
+    ? "This folder is saved with this conversation. Other chats keep their own folders."
+    : "This folder is saved when the first message is sent. Other chats keep their own folders.";
+  dom.chatWorkspaceError.textContent = "";
+  dom.chatWorkspaceDefault.classList.toggle("hidden", !state.boot?.workspace);
+  // Prefill the agent section with the session's effective settings: stored
+  // overrides when present, otherwise the global defaults.
+  const effective = effectiveAgentSettings();
+  dom.chatAllowWrite.checked = effective.allowWrite;
+  dom.chatAllowShell.checked = effective.allowShell;
+  dom.chatAllowBrowser.checked = effective.allowBrowser;
+  dom.chatShellTimeout.value = String(effective.shellTimeoutSeconds);
+  dom.chatSystemIdentity.value = effective.systemIdentity;
+  dom.chatSystemExtra.value = effective.systemPromptExtra;
+  dom.chatWorkspaceApply.textContent = "Save";
+  dom.chatWorkspaceApply.disabled = false;
+  dom.workspaceLayer.classList.remove("hidden");
+  window.requestAnimationFrame(() => {
+    dom.chatWorkspaceInput.focus();
+    dom.chatWorkspaceInput.select();
+  });
+}
+
+// The agent-behavior settings in effect for the current context: stored
+// per-session overrides when present, otherwise the global defaults.
+function effectiveAgentSettings() {
+  const config = state.config ?? {};
+  const stored = state.sessionId ? state.sessionMeta?.agentSettings : state.pendingAgentSettings;
+  return {
+    allowWrite: stored ? stored.allowWrite !== false : config.allowWrite !== false,
+    allowShell: stored ? stored.allowShell !== false : config.allowShell !== false,
+    allowBrowser: stored ? stored.allowBrowser !== false : config.allowBrowser !== false,
+    shellTimeoutSeconds: stored?.shellTimeoutSeconds ?? config.shellTimeoutSeconds ?? 600,
+    systemIdentity: stored?.systemIdentity ?? config.systemIdentity ?? "",
+    systemPromptExtra: stored?.systemPromptExtra ?? config.systemPromptExtra ?? "",
+  };
+}
+
+function collectChatAgentSettings() {
+  return {
+    allowWrite: dom.chatAllowWrite.checked,
+    allowShell: dom.chatAllowShell.checked,
+    allowBrowser: dom.chatAllowBrowser.checked,
+    shellTimeoutSeconds: Math.min(
+      3600,
+      Math.max(10, Math.round(Number(dom.chatShellTimeout.value) || 600)),
+    ),
+    systemIdentity: dom.chatSystemIdentity.value.trim(),
+    systemPromptExtra: dom.chatSystemExtra.value.trim(),
+  };
+}
+
+// In-web folder picker for the workspace modal. Replaces the native OS
+// dialog: the server lists directory names, the user navigates, and the
+// input tracks the current path for "Use folder".
+const folderPickerState = {
+  open: false,
+  path: "",
+  parent: null,
+  home: "",
+  drives: [],
+  names: [],
+  truncated: false,
+};
+
+function toggleFolderPicker(force) {
+  if (!dom.folderPicker) return;
+  const next = typeof force === "boolean" ? force : !folderPickerState.open;
+  folderPickerState.open = next;
+  dom.folderPicker.classList.toggle("hidden", !next);
+  if (next) openFolderListing(dom.chatWorkspaceInput.value.trim());
+}
+
+async function openFolderListing(rawPath) {
+  const list = dom.folderPickerList;
+  if (!list) return;
+  list.innerHTML = '<p class="folder-picker-note">Loading…</p>';
+  dom.chatWorkspaceError.textContent = "";
+  try {
+    const data = await apiRequest("/api/fs/list", { method: "POST", body: { path: rawPath } });
+    folderPickerState.path = typeof data.path === "string" ? data.path : "";
+    folderPickerState.parent = typeof data.parent === "string" ? data.parent : null;
+    folderPickerState.home = typeof data.home === "string" ? data.home : "";
+    folderPickerState.drives = Array.isArray(data.drives) ? data.drives : [];
+    folderPickerState.names = Array.isArray(data.directories) ? data.directories : [];
+    folderPickerState.truncated = data.truncated === true;
+    if (folderPickerState.path) dom.chatWorkspaceInput.value = folderPickerState.path;
+    renderFolderListing();
+  } catch (error) {
+    list.innerHTML = "";
+    dom.chatWorkspaceError.textContent = error.message;
+  }
+}
+
+function renderFolderListing() {
+  const { path, parent, drives, names, truncated } = folderPickerState;
+  const isDriveView = !path;
+  dom.folderPickerPath.textContent = path || "This PC";
+  dom.folderUp.disabled = !parent;
+  dom.folderHome.disabled = isDriveView || !folderPickerState.home;
+  dom.folderDrives.classList.toggle("hidden", drives.length === 0);
+  const list = dom.folderPickerList;
+  list.innerHTML = "";
+  if (truncated) {
+    const note = el("p", "folder-picker-note");
+    note.textContent = `Showing the first ${names.length} folders — type a deeper path in the field above.`;
+    list.append(note);
+  }
+  const entries = isDriveView
+    ? drives.map((drive) => ({ name: drive, drive: true }))
+    : names.map((name) => ({ name, drive: false }));
+  if (entries.length === 0 && !truncated) {
+    const empty = el("p", "folder-picker-note");
+    empty.textContent = isDriveView ? "No drives found." : "No subfolders here — this is the folder to use.";
+    list.append(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const item = el("button", "folder-item");
+    item.type = "button";
+    item.innerHTML =
+      `<span class="folder-item-icon">${ICONS.folder}</span>` +
+      `<span class="folder-item-name">${escapeHtml(entry.name)}</span>`;
+    item.addEventListener("click", () => {
+      openFolderListing(entry.drive ? entry.name : joinPickerPath(path, entry.name));
+    });
+    list.append(item);
+  }
+}
+
+function joinPickerPath(base, name) {
+  const endsWithSeparator = /\\$|\/$/.test(base);
+  const separator = endsWithSeparator ? "" : base.includes("\\") ? "\\" : "/";
+  return `${base}${separator}${name}`;
+}
+
+function applySessionWorkspaceMeta(meta) {
+  if (!meta || typeof meta.id !== "string") return;
+  if (state.sessionId !== meta.id) return;
+  state.sessionMeta = { ...state.sessionMeta, ...meta };
+  if (state.session && state.session.id === meta.id) {
+    state.session = { ...state.session, workspace: meta.workspace };
+  }
+  upsertSessionMeta(state.sessionMeta);
+  renderWorkspace();
+}
+
+async function setSessionSettings(workspace, agentSettings) {
+  const data = await apiRequest(`/api/sessions/${encodeURIComponent(state.sessionId)}`, {
+    method: "PATCH",
+    body: { workspace, agentSettings },
+  });
+  applySessionWorkspaceMeta(data.session);
+  return data.session;
+}
+
+async function applyChatWorkspace() {
+  if (state.fatal) return;
+  const value = dom.chatWorkspaceInput.value.trim();
+  if (!value) {
+    dom.chatWorkspaceError.textContent = "Enter a folder path first.";
+    dom.chatWorkspaceInput.focus();
+    return;
+  }
+  dom.chatWorkspaceError.textContent = "";
+  dom.chatWorkspaceApply.disabled = true;
+  dom.chatWorkspaceApply.textContent = "Saving…";
+  const agentSettings = collectChatAgentSettings();
+  try {
+    if (state.sessionId) {
+      await setSessionSettings(value, agentSettings);
+      toast("Settings updated for this chat.");
+    } else {
+      const data = await apiRequest("/api/workspace/validate", {
+        method: "POST",
+        body: { path: value },
+      });
+      state.pendingWorkspace = typeof data.workspace === "string" ? data.workspace : value;
+      state.pendingAgentSettings = agentSettings;
+      renderWorkspace();
+      renderEmptyState();
+      toast("Settings saved for this new chat.");
+    }
+    closeWorkspaceDialog();
+  } catch (error) {
+    dom.chatWorkspaceError.textContent = error.message;
+    dom.chatWorkspaceApply.disabled = false;
+    dom.chatWorkspaceApply.textContent = "Use folder";
+  }
+}
+
+async function useDefaultChatWorkspace() {
+  if (state.fatal || !state.boot?.workspace) return;
+  if (!state.sessionId) {
+    state.pendingWorkspace = state.boot.workspace;
+    renderWorkspace();
+    renderEmptyState();
+    closeWorkspaceDialog();
+    toast("This new chat will use the default folder.");
+    return;
+  }
+  dom.chatWorkspaceError.textContent = "";
+  dom.chatWorkspaceApply.disabled = true;
+  dom.chatWorkspaceApply.textContent = "Changing…";
+  try {
+    await setSessionWorkspace(null);
+    toast("This chat now uses the default folder.");
+    closeWorkspaceDialog();
+  } catch (error) {
+    dom.chatWorkspaceError.textContent = error.message;
+    dom.chatWorkspaceApply.disabled = false;
+    dom.chatWorkspaceApply.textContent = "Use folder";
   }
 }
 
@@ -1681,6 +2312,7 @@ function addProviderFromPreset(presetId) {
     vision: preset.vision !== false,
     nativeSearch: preset.nativeSearch === true,
     maxTokens: undefined,
+    thinkingBudgetTokens: undefined,
     hasKey: false,
     keyHint: undefined,
     keySource: "none",
@@ -1758,6 +2390,10 @@ function handleSettingsInput(event) {
     } else if (field === "maxTokens") {
       const value = Number(target.value);
       draft.maxTokens = target.value.trim() && Number.isFinite(value) ? Math.round(value) : undefined;
+    } else if (field === "thinkingBudgetTokens") {
+      const value = Number(target.value);
+      draft.thinkingBudgetTokens =
+        target.value.trim() && Number.isFinite(value) ? Math.round(value) : undefined;
     } else if (field === "vision") {
       draft.vision = target.checked;
     } else if (field === "nativeSearch") {
@@ -1788,9 +2424,44 @@ function handleSettingsInput(event) {
     draft.allowWrite = target.checked;
     updateReadonlyNote();
     markSettingsDirty();
-  } else if (target.id === "max-steps") {
+  } else if (target.id === "allow-shell") {
+    draft.allowShell = target.checked;
+    updateReadonlyNote();
+    markSettingsDirty();
+  } else if (target.id === "allow-browser") {
+    draft.allowBrowser = target.checked;
+    updateReadonlyNote();
+    markSettingsDirty();
+  } else if (target.id === "browser-headless") {
+    draft.browserHeadless = target.checked;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-enabled") {
+    draft.qqbot.enabled = target.checked;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-app-id") {
+    draft.qqbot.appId = target.value;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-app-secret") {
+    draft.qqbot.appSecret = target.value;
+    draft.qqbot._clearSecret = false;
+    renderQqbotSecretHint();
+    markSettingsDirty();
+  } else if (target.id === "qqbot-owner") {
+    draft.qqbot.owner = target.value;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-clear-secret") {
+    draft.qqbot._clearSecret = true;
+    dom.qqbotAppSecret.value = "";
+    renderQqbotSecretHint();
+    markSettingsDirty();
+  } else if (target.id === "shell-timeout") {
     const value = Number(target.value);
-    draft.maxSteps = Number.isFinite(value) ? Math.min(40, Math.max(1, Math.round(value))) : 10;
+    draft.shellTimeoutSeconds = Number.isFinite(value)
+      ? Math.min(3600, Math.max(10, Math.round(value)))
+      : 600;
+    markSettingsDirty();
+  } else if (target.id === "system-identity") {
+    draft.systemIdentity = target.value;
     markSettingsDirty();
   } else if (target.id === "system-extra") {
     draft.systemPromptExtra = target.value;
@@ -1960,6 +2631,9 @@ async function saveSettings() {
       }),
     };
     if (typeof provider.maxTokens === "number") item.maxTokens = provider.maxTokens;
+    if (typeof provider.thinkingBudgetTokens === "number") {
+      item.thinkingBudgetTokens = provider.thinkingBudgetTokens;
+    }
     if (provider._clearKey) item.apiKey = null;
     else if (provider.apiKey.trim()) item.apiKey = provider.apiKey.trim();
     return item;
@@ -1987,8 +2661,24 @@ async function saveSettings() {
         providers,
         search,
         allowWrite: draft.allowWrite,
+        allowShell: draft.allowShell,
+        allowBrowser: draft.allowBrowser,
+        browserHeadless: draft.browserHeadless,
+        qqbot: {
+          appId: draft.qqbot.appId.trim(),
+          enabled: draft.qqbot.enabled,
+          owner: draft.qqbot.owner.trim(),
+          appSecret: draft.qqbot._clearSecret
+            ? null
+            : draft.qqbot.appSecret.trim() || undefined,
+        },
+        shellTimeoutSeconds: Math.min(
+          3600,
+          Math.max(10, Math.round(Number(draft.shellTimeoutSeconds) || 600)),
+        ),
         maxSteps: Math.min(40, Math.max(1, Math.round(Number(draft.maxSteps) || 10))),
         systemPromptExtra: draft.systemPromptExtra,
+        systemIdentity: draft.systemIdentity,
         defaultProvider,
         defaultModel,
       },
@@ -2061,7 +2751,7 @@ function buildMessageMeta(message, options = {}) {
   return meta;
 }
 
-function buildUserMessage(text, images = []) {
+function buildUserMessage(text, images = [], options = {}) {
   const message = el("div", "msg user");
   const bubble = el("div", "bubble");
   if (text && text.trim()) {
@@ -2087,7 +2777,75 @@ function buildUserMessage(text, images = []) {
     if (row.childElementCount > 0) bubble.append(row);
   }
   message.append(bubble);
+  if (options.messageId) {
+    const actions = el("div", "msg-actions");
+    const button = el("button", "msg-revert");
+    button.type = "button";
+    button.dataset.revert = options.messageId;
+    button.title = "Revert to this message";
+    button.setAttribute("aria-label", "Revert the conversation to this message");
+    button.innerHTML = ICONS.revert;
+    actions.append(button);
+    message.append(actions);
+  }
   return message;
+}
+
+function toggleReasoningCard(card) {
+  const open = !card.classList.contains("open");
+  card.classList.toggle("open", open);
+  const head = qs(".reasoning-head", card);
+  const body = qs(".reasoning-body", card);
+  const hint = qs(".reasoning-hint", card);
+  head?.setAttribute("aria-expanded", String(open));
+  body?.classList.toggle("hidden", !open);
+  if (hint) hint.textContent = open ? "click to hide" : "click to show";
+}
+
+function createReasoningView(text, options = {}) {
+  const card = el("div", "reasoning-card");
+  if (options.redacted) card.classList.add("redacted");
+  if (options.streaming) card.classList.add("streaming");
+  const head = el("button", "reasoning-head");
+  head.type = "button";
+  head.setAttribute("aria-expanded", "false");
+  head.innerHTML =
+    `<span class="reasoning-icon">${ICONS.spark}</span>` +
+    `<span class="reasoning-label">${options.streaming ? "Thinking…" : "Thought process"}</span>` +
+    '<span class="reasoning-hint">click to show</span>' +
+    '<span class="reasoning-chev"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg></span>';
+  const body = el("div", "reasoning-body hidden");
+  const content = el("div", "reasoning-text");
+  content.textContent = options.redacted
+    ? "This provider returned encrypted reasoning that cannot be displayed."
+    : text;
+  body.append(content);
+  card.append(head, body);
+  return { card, head, body, content, text: text || "", redacted: options.redacted === true };
+}
+
+function setReasoningText(view, text) {
+  if (!view) return;
+  view.text = text;
+  view.content.textContent = view.redacted
+    ? "This provider returned encrypted reasoning that cannot be displayed."
+    : text;
+}
+
+function setReasoningStreaming(view, streaming) {
+  if (!view) return;
+  view.card.classList.toggle("streaming", streaming);
+  const label = qs(".reasoning-label", view.card);
+  if (label) label.textContent = streaming ? "Thinking…" : "Thought process";
+}
+
+function reasoningViewForParts(parts) {
+  const text = parts
+    .map((part) => (typeof part.text === "string" ? part.text : ""))
+    .filter((value) => value.trim())
+    .join("\n\n");
+  const redacted = !text && parts.some((part) => Boolean(part.redactedData));
+  return createReasoningView(text, { redacted, streaming: false });
 }
 
 function buildSearchCard(query, results) {
@@ -2150,12 +2908,14 @@ function buildSearchCard(query, results) {
 
 function toolBodyHtml(result) {
   if (!result) return '<p class="tool-pending-note">Running…</p>';
-  const content = typeof result.content === "string" ? result.content : "";
+  const display = typeof result.display === "string" ? result.display : "";
+  const content = display || (typeof result.content === "string" ? result.content : "");
   let html = "";
   if (content) {
     const lines = content.split("\n");
     const isDiff =
-      /^Edited .*\n\n/i.test(content) || lines.some((line) => line.startsWith("@@"));
+      !display &&
+      (/^Edited .*\n\n/i.test(content) || lines.some((line) => line.startsWith("@@")));
     if (isDiff) {
       const painted = lines.map((line) => {
         let cls = "";
@@ -2271,7 +3031,18 @@ function buildAssistantMessage(message, toolResults) {
   wrapper.append(avatar, content);
 
   let visible = false;
+  const reasoningParts = (Array.isArray(message.parts) ? message.parts : []).filter(
+    (part) =>
+      part &&
+      part.type === "reasoning" &&
+      ((typeof part.text === "string" && part.text.trim()) || part.redactedData),
+  );
+  if (reasoningParts.length > 0) {
+    content.append(reasoningViewForParts(reasoningParts).card);
+    visible = true;
+  }
   for (const part of Array.isArray(message.parts) ? message.parts : []) {
+    if (part.type === "reasoning") continue;
     if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
       const md = el("div", "md");
       md.innerHTML = renderMarkdown(part.text);
@@ -2306,6 +3077,16 @@ function buildAssistantMessage(message, toolResults) {
   return wrapper;
 }
 
+function buildCompactionDivider(summary) {
+  const details = el("details", "compaction-divider");
+  const label = el("summary");
+  label.textContent = "Earlier messages were summarized to fit the context window";
+  const body = el("div", "compaction-body md");
+  body.innerHTML = renderMarkdown(typeof summary === "string" ? summary : "");
+  details.append(label, body);
+  return details;
+}
+
 function renderSessionMessages(session) {
   dom.messages.innerHTML = "";
   const toolResults = new Map();
@@ -2315,6 +3096,15 @@ function renderSessionMessages(session) {
       if (part.type === "tool_result") toolResults.set(part.id, part);
     }
   }
+
+  const compaction =
+    session.compaction && typeof session.compaction === "object" ? session.compaction : null;
+  const throughId =
+    compaction && typeof compaction.throughMessageId === "string"
+      ? compaction.throughMessageId
+      : "";
+  const summaryText =
+    compaction && typeof compaction.summary === "string" ? compaction.summary : "";
 
   let rendered = 0;
   for (const message of Array.isArray(session.messages) ? session.messages : []) {
@@ -2326,7 +3116,9 @@ function renderSessionMessages(session) {
       const images = (Array.isArray(message.parts) ? message.parts : []).filter(
         (part) => part.type === "image",
       );
-      dom.messages.append(buildUserMessage(text, images));
+      dom.messages.append(
+        buildUserMessage(text, images, { messageId: message.id }),
+      );
       rendered += 1;
     } else if (message.role === "assistant") {
       const node = buildAssistantMessage(message, toolResults);
@@ -2334,6 +3126,9 @@ function renderSessionMessages(session) {
         dom.messages.append(node);
         rendered += 1;
       }
+    }
+    if (throughId && message.id === throughId) {
+      dom.messages.append(buildCompactionDivider(summaryText));
     }
   }
   updateChatView();
@@ -2346,8 +3141,8 @@ function renderSessionMessages(session) {
 
 /* ---------- live streaming ---------- */
 
-function renderUserLive(text, images) {
-  dom.messages.append(buildUserMessage(text, images));
+function renderUserLive(text, images, messageId) {
+  dom.messages.append(buildUserMessage(text, images, { messageId }));
   updateChatView();
   state.autoScroll = true;
   maybeScroll(true);
@@ -2378,6 +3173,8 @@ function createAssistantStep(placeholder) {
     thinking,
     md: null,
     text: "",
+    reasoning: null,
+    reasoningText: "",
     streaming: false,
     assistantMessage: null,
     metaEl: null,
@@ -2394,6 +3191,7 @@ function startLive() {
     steps: new Map(),
     lastStep: null,
     toolCards: new Map(),
+    argCards: new Map(),
     usageByStep: new Map(),
     errorTexts: new Set(),
     doneSeen: false,
@@ -2462,6 +3260,22 @@ function handleDelta(stepId, text) {
   scheduleStepRender(step);
 }
 
+function handleReasoningEvent(stepId, text) {
+  if (!state.live || typeof text !== "string" || !text) return;
+  const step = ensureStep(stepId);
+  if (!step) return;
+  if (!step.reasoning) {
+    step.reasoning = createReasoningView("", { streaming: true });
+    step.content.prepend(step.reasoning.card);
+  }
+  step.reasoningText += text;
+  setReasoningText(step.reasoning, step.reasoningText);
+  setReasoningStreaming(step.reasoning, true);
+  step.hadContent = true;
+  state.live.hadContent = true;
+  maybeScroll();
+}
+
 function handleSearchEvent(stepId, query, results) {
   if (!state.live) return;
   const step = ensureStep(stepId);
@@ -2481,7 +3295,36 @@ function handleAssistantEvent(message) {
   if (!state.live || !message || typeof message !== "object") return;
   const step = ensureStep(message.id || `assistant-${Date.now()}`);
   if (!step) return;
-  const text = (Array.isArray(message.parts) ? message.parts : [])
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  const reasoningParts = parts.filter(
+    (part) =>
+      part &&
+      part.type === "reasoning" &&
+      ((typeof part.text === "string" && part.text.trim()) || part.redactedData),
+  );
+  if (reasoningParts.length > 0) {
+    const combined = reasoningParts
+      .map((part) => (typeof part.text === "string" ? part.text : ""))
+      .filter((value) => value.trim())
+      .join("\n\n");
+    const redacted = !combined && reasoningParts.some((part) => part.redactedData);
+    if (!step.reasoning) {
+      step.reasoning = createReasoningView(combined, { redacted, streaming: false });
+      step.content.prepend(step.reasoning.card);
+    } else {
+      if (combined) setReasoningText(step.reasoning, combined);
+      if (redacted) {
+        step.reasoning.redacted = true;
+        step.reasoning.card.classList.add("redacted");
+        setReasoningText(step.reasoning, combined);
+      }
+      setReasoningStreaming(step.reasoning, false);
+    }
+    step.reasoningText = combined || step.reasoningText;
+    step.hadContent = true;
+    state.live.hadContent = true;
+  }
+  const text = parts
     .filter((part) => part.type === "text" && typeof part.text === "string")
     .map((part) => part.text)
     .join("\n\n");
@@ -2521,6 +3364,99 @@ function handleUsageEvent(stepId, usage) {
   if (!state.live || !usage || typeof usage !== "object") return;
   const current = state.live.usageByStep.get(stepId) ?? {};
   state.live.usageByStep.set(stepId, { ...current, ...usage });
+  if (typeof usage.input === "number" && usage.input > 0) {
+    state.lastInputTokens = usage.input;
+    updateContextUsage();
+  }
+}
+
+function toolArgsKey(data) {
+  if (typeof data.callId === "string" && data.callId) return data.callId;
+  return `idx-${data.index}`;
+}
+
+// Preview a tool call whose arguments are still streaming. The call is
+// display-only until tool_start arrives with the complete arguments; write
+// shows the file body as it is generated.
+function handleToolArgsEvent(data) {
+  if (!state.live) return;
+  const live = state.live;
+  const args = data.args && typeof data.args === "object" ? data.args : {};
+  const name = typeof data.name === "string" ? data.name : "";
+  const key = toolArgsKey(data);
+  const step = ensureStep(String(data.stepId ?? "tool-args"));
+  if (!step) return;
+
+  let entry = live.argCards.get(key);
+  if (!entry && key !== `idx-${data.index}`) {
+    // The call id only became known after the first preview; adopt the
+    // placeholder entry instead of adding a second card for the same call.
+    const indexed = live.argCards.get(`idx-${data.index}`);
+    if (indexed) {
+      live.argCards.delete(`idx-${data.index}`);
+      indexed.card.dataset.callId = key;
+      live.argCards.set(key, indexed);
+      entry = indexed;
+    }
+  }
+  if (!entry) {
+    const card = buildToolCard({
+      callId: typeof data.callId === "string" ? data.callId : "",
+      name: name || "tool",
+      args,
+      title: toolTitle(name, args),
+      result: null,
+    });
+    step.content.append(card);
+    step.hadContent = true;
+    live.hadContent = true;
+    entry = { card, step, name };
+    live.argCards.set(key, entry);
+  }
+  if (!entry.name && name) entry.name = name;
+
+  const target = qs(".tool-target", entry.card);
+  if (target) target.textContent = truncate(toolTitle(entry.name, args), 90);
+
+  const content = typeof args.content === "string" ? args.content : "";
+  if (entry.name === "write" && content) {
+    const body = qs(".tool-body", entry.card);
+    if (body) {
+      let pre = qs("pre.tool-stream", body);
+      if (!pre) {
+        body.innerHTML = "";
+        pre = el("pre", "tool-stream");
+        body.append(pre);
+        openToolCard(entry.card);
+        const summary = qs(".tool-summary", entry.card);
+        if (summary) summary.textContent = "Writing…";
+      }
+      if (pre.textContent !== content) pre.textContent = content;
+      maybeScroll();
+    }
+  }
+}
+
+// Remove and return the preview card for a finished call. A preview that never
+// learned its call id is adopted only when it is the sole leftover.
+function takeArgCard(callId) {
+  const live = state.live;
+  if (!live) return null;
+  const direct = live.argCards.get(callId);
+  if (direct) {
+    live.argCards.delete(callId);
+    return direct.card;
+  }
+  let leftoverKey = null;
+  for (const key of live.argCards.keys()) {
+    if (!key.startsWith("idx-")) continue;
+    if (leftoverKey) return null;
+    leftoverKey = key;
+  }
+  if (!leftoverKey) return null;
+  const entry = live.argCards.get(leftoverKey);
+  live.argCards.delete(leftoverKey);
+  return entry.card;
 }
 
 function handleToolStartEvent(callId, name, args, title) {
@@ -2528,17 +3464,187 @@ function handleToolStartEvent(callId, name, args, title) {
   if (state.live.toolCards.has(callId)) return;
   const step = state.live.lastStep ?? ensureStep(`tools-${callId}`);
   if (!step) return;
-  const card = buildToolCard({
-    callId,
-    name,
-    args,
-    title,
-    result: null,
-  });
-  step.content.append(card);
+  // A card may already exist from streaming arguments; keep it and its body.
+  const card = takeArgCard(callId) ?? buildToolCard({ callId, name, args, title, result: null });
+  const target = qs(".tool-target", card);
+  if (target) target.textContent = truncate(title || toolTitle(name, args), 90);
+  const summary = qs(".tool-summary", card);
+  if (summary) summary.textContent = "Running…";
+  if (card.parentElement !== step.content) step.content.append(card);
+  if (name === "ask_user") renderAskPrompt(card, callId, args);
   step.hadContent = true;
   state.live.hadContent = true;
   state.live.toolCards.set(callId, { card, step });
+  maybeScroll();
+}
+
+// ask_user: show the question inline with choices and an answer box, and post
+// the reply to the server so the blocked tool call resolves.
+function renderAskPrompt(card, callId, args) {
+  if (!callId) return;
+  const body = qs(".tool-body", card);
+  if (!body) return;
+  body.innerHTML = "";
+  const question = typeof args?.question === "string" ? args.question : "";
+  if (question) {
+    const q = el("p", "ask-question");
+    q.textContent = question;
+    body.append(q);
+  }
+  const choices = Array.isArray(args?.choices)
+    ? args.choices.filter((choice) => typeof choice === "string" && choice.trim()).slice(0, 6)
+    : [];
+  if (choices.length > 0) {
+    const row = el("div", "ask-choices");
+    for (const choice of choices) {
+      const button = el("button", "btn small ask-choice");
+      button.type = "button";
+      button.textContent = choice.trim();
+      button.addEventListener("click", () => submitAskAnswer(card, callId, choice.trim()));
+      row.append(button);
+    }
+    body.append(row);
+  }
+  const row = el("div", "ask-row");
+  const input = el("input");
+  input.type = "text";
+  input.placeholder = "Type your answer…";
+  input.maxLength = 20000;
+  const send = el("button", "btn primary ask-send");
+  send.type = "button";
+  send.textContent = "Answer";
+  const submit = () => {
+    const value = input.value.trim();
+    if (!value) {
+      input.focus();
+      return;
+    }
+    submitAskAnswer(card, callId, value);
+  };
+  send.addEventListener("click", submit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submit();
+    }
+  });
+  row.append(input, send);
+  body.append(row);
+  openToolCard(card);
+  const summary = qs(".tool-summary", card);
+  if (summary) summary.textContent = "Waiting for you…";
+  maybeScroll();
+}
+
+function setAskUiDisabled(card, disabled) {
+  const input = qs(".ask-row input", card);
+  const send = qs(".ask-send", card);
+  for (const button of qsa(".ask-choice", card)) button.disabled = disabled;
+  if (input) input.disabled = disabled;
+  if (send) send.disabled = disabled;
+}
+
+async function submitAskAnswer(card, callId, answer) {
+  setAskUiDisabled(card, true);
+  try {
+    await apiRequest(`/api/asks/${encodeURIComponent(callId)}/answer`, {
+      method: "POST",
+      body: { answer },
+    });
+    const summary = qs(".tool-summary", card);
+    if (summary) summary.textContent = "Answered";
+  } catch (error) {
+    toast(`Could not send the answer: ${error.message}`, "error");
+    setAskUiDisabled(card, false);
+  }
+}
+
+// Elevation: the agent needs access outside its workspace. An inline card
+// with Approve/Deny resolves the blocked tool call; approving grants the
+// closest directory for the rest of the session.
+function renderElevationCard(data) {
+  if (!state.live) return;
+  if (!data || typeof data.id !== "string" || !data.id) return;
+  const step = state.live.lastStep ?? ensureStep(`elevation-${data.id}`);
+  if (!step) return;
+  const card = el("div", "elevation-card");
+  card.dataset.elevationId = data.id;
+
+  const head = el("div", "elevation-head");
+  head.innerHTML = `<span class="elevation-icon">${ICONS.shield}</span><span>Workspace access request</span>`;
+  card.append(head);
+
+  const body = el("div", "elevation-body");
+  const pathLine = el("p", "elevation-path");
+  pathLine.textContent = typeof data.path === "string" ? data.path : "";
+  body.append(pathLine);
+  if (typeof data.action === "string" && data.action.trim()) {
+    const actionLine = el("p", "elevation-action");
+    actionLine.textContent = data.action;
+    body.append(actionLine);
+  }
+
+  const row = el("div", "elevation-actions");
+  const decide = async (approved) => {
+    for (const button of qsa("button", row)) button.disabled = true;
+    try {
+      await apiRequest(`/api/elevations/${encodeURIComponent(data.id)}/resolve`, {
+        method: "POST",
+        body: { approved },
+      });
+      card.classList.toggle("approved", approved);
+      card.classList.toggle("denied", !approved);
+      const label = el("p", "elevation-result");
+      label.textContent = approved ? "Approved — the agent can continue." : "Denied.";
+      row.replaceWith(label);
+    } catch (error) {
+      toast(`Could not record the decision: ${error.message}`, "error");
+      for (const button of qsa("button", row)) button.disabled = false;
+    }
+  };
+  const approve = el("button", "btn primary small");
+  approve.type = "button";
+  approve.textContent = "Approve";
+  approve.addEventListener("click", () => decide(true));
+  const deny = el("button", "btn small");
+  deny.type = "button";
+  deny.textContent = "Deny";
+  deny.addEventListener("click", () => decide(false));
+  row.append(approve, deny);
+  body.append(row);
+  card.append(body);
+
+  step.content.append(card);
+  step.hadContent = true;
+  state.live.hadContent = true;
+  maybeScroll();
+}
+
+function handleToolOutputEvent(data) {
+  if (!state.live) return;
+  const entry = state.live.toolCards.get(data.callId);
+  let card = entry ? entry.card : null;
+  if (!card) {
+    // Fall back to the rendered card in case the live map was cleared early.
+    card = qs(
+      `.tool-card[data-call-id="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(data.callId) : data.callId}"]`,
+      dom.messages,
+    );
+  }
+  if (!card) return;
+  const body = qs(".tool-body", card);
+  if (!body) return;
+  let pre = qs("pre.tool-stream", body);
+  if (!pre) {
+    body.innerHTML = "";
+    pre = el("pre", "tool-stream");
+    body.append(pre);
+    // Reveal the card so the user can watch output arrive in real time.
+    openToolCard(card);
+    const summary = qs(".tool-summary", card);
+    if (summary) summary.textContent = "Streaming…";
+  }
+  pre.textContent += String(data.chunk ?? "").replace(/\r\n?/g, "\n");
   maybeScroll();
 }
 
@@ -2547,6 +3653,7 @@ function handleToolEndEvent(data) {
   const entry = state.live.toolCards.get(data.callId);
   const result = {
     content: typeof data.content === "string" ? data.content : "",
+    display: typeof data.display === "string" ? data.display : "",
     isError: data.isError === true,
     summary: data.summary,
     images: Array.isArray(data.images) ? data.images : [],
@@ -2608,7 +3715,12 @@ function finalizeStep(step, live) {
     step.thinking.remove();
     step.thinking = null;
   }
-  const hasText = Boolean(step.text) || Boolean(step.assistantMessage) || step.searches.size > 0;
+  if (step.reasoning) setReasoningStreaming(step.reasoning, false);
+  const hasText =
+    Boolean(step.text) ||
+    Boolean(step.reasoningText) ||
+    Boolean(step.assistantMessage) ||
+    step.searches.size > 0;
   const stoppedHere = Boolean(live?.stopped && live.lastStep === step);
   if (!step.metaEl && (step.assistantMessage || ((stoppedHere || step.error) && hasText))) {
     const usage = step.assistantMessage?.usage ?? live?.usageByStep.get(step.id);
@@ -2625,6 +3737,17 @@ function finalizeStep(step, live) {
 function finalizeLive() {
   const live = state.live;
   if (!live) return;
+
+  // Previews whose call never started keep the content streamed so far.
+  for (const entry of live.argCards.values()) {
+    entry.card.classList.remove("pending");
+    entry.card.classList.add("error");
+    const summary = qs(".tool-summary", entry.card);
+    if (summary) summary.textContent = live.stopped ? "Stopped" : "Not completed";
+    openToolCard(entry.card);
+    entry.step.hadContent = true;
+  }
+  live.argCards.clear();
 
   for (const entry of live.toolCards.values()) {
     settlePendingTool(entry.card, live.stopped ? "Stopped" : "Not completed");
@@ -2666,7 +3789,11 @@ function handleDoneEvent(data) {
   if (data.session) {
     state.sessionId = data.session.id;
     state.sessionMeta = data.session;
+    if (state.session && state.session.id === data.session.id) {
+      state.session = { ...state.session, workspace: data.session.workspace };
+    }
     upsertSessionMeta(data.session);
+    renderWorkspace();
     writeStorage(STORAGE_LAST_SESSION, data.session.id);
   }
   if (typeof data.error === "string") noteError(data.error, { toastIt: true });
@@ -2682,9 +3809,14 @@ function handleSseEvent(event, rawData) {
   }
   if (event === "session") {
     if (data && typeof data.id === "string") {
+      state.pendingAgentSettings = null;
       state.sessionId = data.id;
       state.sessionMeta = data;
+      if (state.session && state.session.id === data.id) {
+        state.session = { ...state.session, workspace: data.workspace };
+      }
       upsertSessionMeta(data);
+      renderWorkspace();
       writeStorage(STORAGE_LAST_SESSION, data.id);
     }
     return;
@@ -2692,16 +3824,31 @@ function handleSseEvent(event, rawData) {
   if (!state.live) return;
   if (event === "delta") {
     handleDelta(data.stepId, data.text);
+  } else if (event === "reasoning") {
+    handleReasoningEvent(data.stepId, data.text);
   } else if (event === "search") {
     handleSearchEvent(data.stepId, data.query, data.results);
   } else if (event === "usage") {
     handleUsageEvent(data.stepId, data.usage);
   } else if (event === "notice") {
     if (typeof data.message === "string") toast(data.message, "warn", 6200);
+  } else if (event === "compacted") {
+    if (typeof data.summary === "string") {
+      dom.messages.append(buildCompactionDivider(data.summary));
+      updateChatView();
+      maybeScroll(true);
+      toast("Compacted earlier messages to fit the model's context window.", "warn", 5200);
+    }
   } else if (event === "assistant") {
     handleAssistantEvent(data.message);
+  } else if (event === "tool_args") {
+    handleToolArgsEvent(data);
+  } else if (event === "elevation") {
+    renderElevationCard(data);
   } else if (event === "tool_start") {
     handleToolStartEvent(data.callId, data.name, data.args, data.title);
+  } else if (event === "tool_output") {
+    handleToolOutputEvent(data);
   } else if (event === "tool_end") {
     handleToolEndEvent(data);
   } else if (event === "error") {
@@ -2709,6 +3856,44 @@ function handleSseEvent(event, rawData) {
   } else if (event === "done") {
     handleDoneEvent(data);
   }
+}
+
+/** Live agent progress from another tab or the QQ bot (not our own stream). */
+function handleRemoteAgentEvent(data) {
+  if (!data || typeof data.sessionId !== "string") return;
+  if (data.sessionId !== state.sessionId) return;
+  if (state.controller) return; // our own chat stream already renders these
+  if (!state.live) {
+    startLive();
+    setBusy(true);
+  }
+  const event = data.event;
+  if (event && typeof event.type === "string") {
+    handleSseEvent(event.type, JSON.stringify(event));
+  }
+}
+
+/** A turn started or finished outside this page (QQ bot or another tab). */
+function handleRemoteTurn(data) {
+  if (!data || typeof data.sessionId !== "string") return;
+  if (data.running === true) state.runningSessions.add(data.sessionId);
+  else state.runningSessions.delete(data.sessionId);
+  if (data.sessionId !== state.sessionId) return;
+  if (state.controller) return; // our own chat stream owns the busy state
+  if (data.running === true) {
+    if (!state.live) startLive();
+    setBusy(true);
+    maybeScroll(true);
+    return;
+  }
+  if (state.live) {
+    // Remote turns have no `done` event of their own; this is the end signal.
+    state.live.doneSeen = true;
+    finalizeLive();
+  }
+  state.stopRequested = false;
+  setBusy(false);
+  updateComposerStatus();
 }
 
 function parseSseBlock(block) {
@@ -2761,13 +3946,21 @@ async function* readSseBody(response) {
 }
 
 function stopStream() {
-  if (!state.busy || !state.controller) return;
+  if (!state.busy) return;
   state.stopRequested = true;
   updateComposerStatus();
+  const sessionId = state.sessionId;
   try {
-    state.controller.abort();
+    state.controller?.abort();
   } catch {
     // Ignore.
+  }
+  // Abort server-side too: the turn may belong to a QQ message or to a page
+  // that has since been refreshed.
+  if (sessionId) {
+    apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, { method: "POST" }).catch(() => {
+      // The turn may already have finished.
+    });
   }
 }
 
@@ -2795,7 +3988,7 @@ async function sendMessage() {
     return;
   }
   if (!state.model) {
-    toast("Choose a model from the top bar first.", "warn");
+    toast("Choose a model in the message box first.", "warn");
     openModelMenu();
     return;
   }
@@ -2805,13 +3998,19 @@ async function sendMessage() {
   }
 
   const sentImages = ready.map((item) => ({ dataUrl: item.dataUrl, name: item.name }));
+  const clientMessageId = newMessageId();
   const body = {
     text,
     providerId: provider.id,
     model: state.model,
+    messageId: clientMessageId,
     images: ready.map((item) => ({ mediaId: item.mediaId, name: item.name })),
   };
   if (state.sessionId) body.sessionId = state.sessionId;
+  else {
+    body.workspace = state.pendingWorkspace || state.boot?.workspace || "";
+    if (state.pendingAgentSettings) body.agentSettings = state.pendingAgentSettings;
+  }
 
   const controller = new AbortController();
   state.controller = controller;
@@ -2842,7 +4041,7 @@ async function sendMessage() {
     return;
   }
 
-  renderUserLive(text, sentImages);
+  renderUserLive(text, sentImages, clientMessageId);
   dom.input.value = "";
   state.attachments = [];
   renderAttachments();
@@ -2867,6 +4066,7 @@ async function sendMessage() {
     }
     state.controller = null;
     state.stopRequested = false;
+    if (state.sessionId) state.runningSessions.delete(state.sessionId);
     setBusy(false);
     updateComposerStatus();
     maybeScroll(true);
@@ -2887,6 +4087,18 @@ function isLightboxOpen() {
 function handleChatClick(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
+
+  const revertButton = target.closest("[data-revert]");
+  if (revertButton) {
+    event.preventDefault();
+    const messageId = revertButton.dataset.revert;
+    if (messageId) {
+      revertToMessage(messageId).catch((error) =>
+        toast(`Could not revert the conversation: ${error.message}`, "error"),
+      );
+    }
+    return;
+  }
 
   const copyButton = target.closest(".copy-code");
   if (copyButton) {
@@ -2915,6 +4127,13 @@ function handleChatClick(event) {
   if (toolHead) {
     const card = toolHead.closest(".tool-card");
     if (card) toggleToolCard(card);
+    return;
+  }
+
+  const reasoningHead = target.closest(".reasoning-head");
+  if (reasoningHead) {
+    const card = reasoningHead.closest(".reasoning-card");
+    if (card) toggleReasoningCard(card);
     return;
   }
 
@@ -2988,6 +4207,11 @@ function handleGlobalKeydown(event) {
     if (isLightboxOpen()) {
       event.preventDefault();
       closeLightbox();
+      return;
+    }
+    if (isWorkspaceOpen()) {
+      event.preventDefault();
+      closeWorkspaceDialog();
       return;
     }
     if (isSettingsOpen()) {
@@ -3097,13 +4321,26 @@ function bindEvents() {
   });
 
   dom.settingsBtn.addEventListener("click", () => openSettings());
-  dom.workspace.addEventListener("click", () => {
-    if (state.fatal) return;
-    openSettings("agent");
-    window.requestAnimationFrame(() => {
-      dom.workspaceInput.focus();
-      dom.workspaceInput.select();
-    });
+  dom.workspace.addEventListener("click", openWorkspaceDialog);
+  dom.workspaceModalClose.addEventListener("click", closeWorkspaceDialog);
+  dom.chatWorkspaceCancel.addEventListener("click", closeWorkspaceDialog);
+  dom.chatWorkspaceApply.addEventListener("click", () => {
+    applyChatWorkspace().catch(() => {});
+  });
+  dom.chatWorkspaceBrowse.addEventListener("click", () => toggleFolderPicker());
+  dom.folderUp.addEventListener("click", () => openFolderListing(folderPickerState.parent ?? ""));
+  dom.folderHome.addEventListener("click", () => openFolderListing(folderPickerState.home));
+  dom.folderDrives.addEventListener("click", () => openFolderListing(""));
+  dom.chatWorkspaceDefault.addEventListener("click", () => {
+    useDefaultChatWorkspace().catch(() => {});
+  });
+  dom.chatWorkspaceInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    applyChatWorkspace().catch(() => {});
+  });
+  dom.workspaceLayer.addEventListener("pointerdown", (event) => {
+    if (event.target === dom.workspaceLayer) closeWorkspaceDialog();
   });
   dom.settingsClose.addEventListener("click", tryCloseSettings);
   dom.settingsCancel.addEventListener("click", tryCloseSettings);

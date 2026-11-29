@@ -42,6 +42,17 @@ console.log("Windclaw");
 
 const IMAGE_TEXT = "I can see the attached image. It looks like a tiny pixel — perfect for testing the vision pipeline.";
 
+// Long enough to watch the body arrive in pieces while the call arguments
+// stream; keep it plain text so every fragment renders immediately.
+const MOCK_FILE_BODY = `# Mock note
+
+This file was written by Windclaw's mock provider so the live file preview can
+be watched without an API key. Each paragraph below arrives progressively while
+the model is still generating the tool call.
+
+${Array.from({ length: 12 }, (_, index) => `Paragraph ${index + 1}: the agent writes this file content straight into the tool card.`).join("\n\n")}
+`;
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -51,11 +62,30 @@ function writeData(res: http.ServerResponse, value: unknown): void {
   res.write(`data: ${typeof value === "string" ? value : JSON.stringify(value)}\n\n`);
 }
 
+async function streamReasoning(
+  res: http.ServerResponse,
+  reasoning: string,
+  delayMs = 12,
+): Promise<void> {
+  if (!reasoning) return;
+  const pieces = reasoning.match(/[\s\S]{1,24}/g) ?? [];
+  for (const piece of pieces) {
+    if (res.destroyed || res.writableEnded) return;
+    writeData(res, {
+      id: "mock",
+      choices: [{ index: 0, delta: { reasoning_content: piece } }],
+    });
+    await delay(delayMs);
+  }
+}
+
 async function streamText(
   res: http.ServerResponse,
   text: string,
   delayMs = 12,
+  reasoning = "",
 ): Promise<void> {
+  await streamReasoning(res, reasoning, delayMs);
   const pieces = text.match(/[\s\S]{1,24}/g) ?? [];
   for (const piece of pieces) {
     if (res.destroyed || res.writableEnded) return;
@@ -74,31 +104,54 @@ async function streamText(
   res.end();
 }
 
-function streamToolCall(
+async function streamToolCall(
   res: http.ServerResponse,
   name: string,
   args: Record<string, unknown>,
-): void {
+  reasoning = "",
+  delayMs = 12,
+): Promise<void> {
+  await streamReasoning(res, reasoning, delayMs);
+  if (res.destroyed || res.writableEnded) return;
   writeData(res, {
     id: "mock",
     choices: [
       {
         index: 0,
-        delta: {
-          role: "assistant",
-          content: "Let me check that for you.\n\n",
-          tool_calls: [
-            {
-              index: 0,
-              id: `call_${Date.now()}`,
-              type: "function",
-              function: { name, arguments: JSON.stringify(args) },
-            },
-          ],
-        },
+        delta: { role: "assistant", content: "Let me check that for you.\n\n" },
       },
     ],
   });
+  // Send the arguments the way a real model does, in small fragments, so the
+  // UI can show a file body as it is generated (tool_args previews).
+  const json = JSON.stringify(args);
+  const fragments = json.match(/[\s\S]{1,10}/g) ?? [json];
+  const callId = `call_${Date.now()}`;
+  for (let index = 0; index < fragments.length; index += 1) {
+    if (res.destroyed || res.writableEnded) return;
+    writeData(res, {
+      id: "mock",
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                ...(index === 0 ? { id: callId, type: "function" } : {}),
+                function: {
+                  ...(index === 0 ? { name } : {}),
+                  arguments: fragments[index],
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await delay(delayMs);
+  }
+  if (res.destroyed || res.writableEnded) return;
   writeData(res, {
     choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
     usage: { prompt_tokens: 120, completion_tokens: 24 },
@@ -107,7 +160,19 @@ function streamToolCall(
   res.end();
 }
 
-function userText(messages: Array<{ role?: string; content?: unknown }>): string {
+interface MockMessage {
+  role?: string;
+  content?: unknown;
+  reasoning_content?: unknown;
+  tool_calls?: unknown;
+}
+
+interface MockChatRequest {
+  model?: string;
+  messages?: MockMessage[];
+}
+
+function userText(messages: MockMessage[]): string {
   const last = [...messages].reverse().find((message) => message.role === "user");
   if (!last) return "";
   if (typeof last.content === "string") return last.content;
@@ -121,7 +186,7 @@ function userText(messages: Array<{ role?: string; content?: unknown }>): string
     .join(" ");
 }
 
-function hasImage(messages: Array<{ role?: string; content?: unknown }>): boolean {
+function hasImage(messages: MockMessage[]): boolean {
   const last = [...messages].reverse().find((message) => message.role === "user");
   return Boolean(
     last &&
@@ -136,6 +201,28 @@ function hasImage(messages: Array<{ role?: string; content?: unknown }>): boolea
 const server = http.createServer((req, res) => {
   void (async () => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/test-page") {
+      // A page for the browser automation route to navigate to.
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<head><title>Windclaw mock test page</title></head>
+<body>
+  <h1>Mock test page</h1>
+  <p>This page exists so the browser tools can be exercised without the internet.</p>
+  <label>Name <input id="name" type="text" placeholder="Type here" /></label>
+  <button id="greet">Greet</button>
+  <p id="output"></p>
+  <script>
+    document.getElementById("greet").addEventListener("click", () => {
+      document.getElementById("output").textContent =
+        "Hello, " + (document.getElementById("name").value || "stranger") + "!";
+    });
+  </script>
+</body>
+</html>`);
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/v1/models") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -143,6 +230,7 @@ const server = http.createServer((req, res) => {
           data: [
             { id: "mock-chat", name: "Mock Chat", context_length: 128000 },
             { id: "mock-vision", name: "Mock Vision", context_length: 200000 },
+            { id: "deepseek-flash", name: "DeepSeek Mock", context_length: 128000 },
             { id: "text-embedding-3-small" },
           ],
         }),
@@ -176,11 +264,30 @@ const server = http.createServer((req, res) => {
       for await (const chunk of req) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-        messages?: Array<{ role?: string; content?: unknown }>;
-      };
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as MockChatRequest;
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const text = userText(messages);
+      const reasoningModel = /deepseek/i.test(String(body.model ?? ""));
+      const thinking = (value: string): string => (reasoningModel ? value : "");
+
+      if (reasoningModel) {
+        const toolTurn = messages.find(
+          (message) => message.role === "assistant" && Array.isArray(message.tool_calls),
+        );
+        if (toolTurn && typeof toolTurn.reasoning_content !== "string") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                message:
+                  "reasoning_content must be passed back when the API responds with reasoning_content.",
+              },
+            }),
+          );
+          return;
+        }
+      }
+
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -193,11 +300,21 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (hasImage(messages)) {
-        await streamText(res, IMAGE_TEXT);
+        await streamText(
+          res,
+          IMAGE_TEXT,
+          12,
+          thinking("There is an image attached. I should inspect it carefully. "),
+        );
         return;
       }
       if (messages.some((message) => message.role === "tool")) {
-        await streamText(res, FINAL_TEXT);
+        await streamText(
+          res,
+          FINAL_TEXT,
+          12,
+          thinking("The workspace listing is ready, so I can summarize it now. "),
+        );
         return;
       }
       if (/\bslow\b/i.test(text)) {
@@ -205,18 +322,82 @@ const server = http.createServer((req, res) => {
           res,
           `${"This is a deliberately slow response so the stop button can be tested. ".repeat(40)}`,
           120,
+          thinking("The user wants a slow response so they can test stopping it. "),
+        );
+        return;
+      }
+      if (/\bshell\b/i.test(text)) {
+        await streamToolCall(
+          res,
+          "shell",
+          {
+            command: `"${process.execPath}" -e "console.log('shell-ok from the workspace')"`,
+            timeoutSeconds: 20,
+          },
+          thinking("I should run a small command to verify the shell tool. "),
+        );
+        return;
+      }
+      if (/\bwrite\b/i.test(text)) {
+        await streamToolCall(
+          res,
+          "write",
+          {
+            path: "mock-note.md",
+            content: MOCK_FILE_BODY,
+          },
+          thinking("I should write the file the user asked for. "),
+          40,
+        );
+        return;
+      }
+      if (/\bbrowser\b/i.test(text)) {
+        await streamToolCall(
+          res,
+          "browser_navigate",
+          { url: `http://127.0.0.1:${port}/test-page` },
+          thinking("I should open the mock test page in the browser. "),
+          40,
+        );
+        return;
+      }
+      if (/\bask\b/i.test(text)) {
+        await streamToolCall(
+          res,
+          "ask_user",
+          {
+            question: "Which flavor should the demo use?",
+            choices: ["Vanilla", "Chocolate", "Strawberry"],
+          },
+          thinking("I need the user to pick a flavor before I can continue. "),
+          40,
         );
         return;
       }
       if (/\bsearch\b/i.test(text)) {
-        streamToolCall(res, "web_search", { query: "windclaw local ai agent", maxResults: 3 });
+        await streamToolCall(
+          res,
+          "web_search",
+          { query: "windclaw local ai agent", maxResults: 3 },
+          thinking("I need current search results before answering. "),
+        );
         return;
       }
       if (/\b(hello|hi|simple|plain|no tools)\b/i.test(text)) {
-        await streamText(res, SIMPLE_TEXT);
+        await streamText(
+          res,
+          SIMPLE_TEXT,
+          12,
+          thinking("This is a simple greeting, so I can answer directly. "),
+        );
         return;
       }
-      streamToolCall(res, "ls", { path: ".", depth: 1 });
+      await streamToolCall(
+        res,
+        "ls",
+        { path: ".", depth: 1 },
+        thinking("I should inspect the workspace before answering. "),
+      );
       return;
     }
 
@@ -231,7 +412,7 @@ const server = http.createServer((req, res) => {
 server.listen(port, "127.0.0.1", () => {
   const address = server.address() as AddressInfo;
   console.log(`Mock provider listening on http://127.0.0.1:${address.port}/v1`);
-  console.log("Models: mock-chat, mock-vision · SearXNG endpoint: /search");
+  console.log("Models: mock-chat, mock-vision, deepseek-flash · SearXNG endpoint: /search");
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

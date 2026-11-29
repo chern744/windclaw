@@ -18,12 +18,19 @@ import {
   windclawHome,
 } from "./config.ts";
 import { fetchModels } from "./models.ts";
+import { stopAllBackgroundJobs } from "./background.ts";
+import { stopBrowser } from "./browser.ts";
+import { answerAsk, stopAllAsks } from "./asks.ts";
+import { grantRootForPath, requestElevation, resolveElevation, stopAllElevations, cancelElevationsForSession } from "./elevations.ts";
+import { startQqBot, stopQqBot, stopQqBotTurn } from "./qqbot.ts";
 import { visionEnabled } from "./providers/index.ts";
 import { runWebSearch } from "./search.ts";
 import {
   imageExtension,
   MediaStore,
   SessionStore,
+  normalizeAgentSettings,
+  titleFromText,
   toSessionMeta,
 } from "./storage.ts";
 import { errorMessage, formatBytes, randomId } from "./util.ts";
@@ -33,7 +40,9 @@ import type {
   ImagePart,
   ProviderConfig,
   ProviderKind,
+  QqBotConfig,
   SearchConfig,
+  SessionAgentSettings,
   StoredSession,
 } from "./types.ts";
 
@@ -153,6 +162,106 @@ function stringField(
   return options.max ? trimmed.slice(0, options.max) : trimmed;
 }
 
+/**
+ * List the subfolders of a filesystem path for the in-web folder picker. An
+ * empty path means "start here": the drive list on Windows, the home folder
+ * elsewhere. Directory names only — no file contents — and capped so a huge
+ * folder cannot flood the response.
+ */
+const MAX_LISTED_DIRECTORIES = 500;
+
+interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  home: string;
+  directories: string[];
+  drives?: string[];
+  truncated?: boolean;
+}
+
+function listWindowsDrives(): string[] {
+  const drives: string[] = [];
+  for (let letter = 65; letter <= 90; letter += 1) {
+    const drive = `${String.fromCharCode(letter)}:\\`;
+    try {
+      if (fs.existsSync(drive)) drives.push(drive);
+    } catch {
+      // Unreadable drive letter; skip it.
+    }
+  }
+  return drives;
+}
+
+function expandTilde(value: string, home: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return path.join(home, value.slice(2));
+  }
+  return value;
+}
+
+function listDirectories(rawPath: string): DirectoryListing {
+  const home = os.homedir();
+  const isWindows = process.platform === "win32";
+  const trimmed = rawPath.trim();
+
+  if (!trimmed) {
+    if (isWindows) {
+      return { path: "", parent: null, home, drives: listWindowsDrives(), directories: [] };
+    }
+    return listDirectories(home);
+  }
+
+  const target = path.resolve(expandTilde(trimmed, home));
+  let info: fs.Stats;
+  try {
+    info = fs.statSync(target);
+  } catch {
+    throw new HttpError(400, `Folder not found: ${target}`);
+  }
+  if (!info.isDirectory()) {
+    throw new HttpError(400, `Not a folder: ${target}`);
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(target, { withFileTypes: true });
+  } catch (error) {
+    throw new HttpError(400, `Cannot read ${target}: ${errorMessage(error)}`);
+  }
+
+  const directories: string[] = [];
+  let truncated = false;
+  for (const entry of entries) {
+    if (directories.length >= MAX_LISTED_DIRECTORIES) {
+      truncated = true;
+      break;
+    }
+    let isDirectory = entry.isDirectory();
+    if (!isDirectory && entry.isSymbolicLink()) {
+      // Follow symlinks so linked folders are navigable; broken ones drop out.
+      try {
+        isDirectory = fs.statSync(path.join(target, entry.name)).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isDirectory) directories.push(entry.name);
+  }
+  directories.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+
+  const parentPath = path.dirname(target);
+  const listing: DirectoryListing = {
+    path: target,
+    parent: parentPath === target ? null : parentPath,
+    home,
+    directories,
+  };
+  if (truncated) listing.truncated = true;
+  if (isWindows) listing.drives = listWindowsDrives();
+  return listing;
+}
+
 function providerFor(config: AppConfig, id: string | undefined): ProviderConfig | undefined {
   if (id) return config.providers.find((provider) => provider.id === id);
   return (
@@ -186,8 +295,36 @@ function mergeProviderKeys(rawProviders: unknown, existing: ProviderConfig[]): u
   return result;
 }
 
-function mergeSearchKeys(rawSearch: unknown, existing: SearchConfig): SearchConfig {
-  const record = asRecord(rawSearch);
+/**
+ * Merge QQ bot credentials from a settings draft. The app secret is stored in
+ * the local config and never leaves the machine; the browser only ever sees a
+ * masked hint, so a blank or missing field keeps the saved secret and null
+ * clears it.
+ */
+function mergeQqbotSecrets(
+  raw: unknown,
+  existing: QqBotConfig | undefined,
+): QqBotConfig | undefined {
+  if (!existing && !asRecord(raw)) return undefined;
+  const record = asRecord(raw);
+  if (!record) return existing;
+  const merged: QqBotConfig = {
+    appId: typeof record.appId === "string" ? record.appId.trim().slice(0, 64) : existing?.appId ?? "",
+  };
+  const owner = typeof record.owner === "string" ? record.owner.trim().slice(0, 128) : existing?.owner;
+  if (owner) merged.owner = owner;
+  if (record.appSecret === null) {
+    // Clear the saved secret.
+  } else if (typeof record.appSecret === "string" && record.appSecret.trim()) {
+    merged.appSecret = record.appSecret.trim().slice(0, 128);
+  } else if (existing?.appSecret) {
+    merged.appSecret = existing.appSecret;
+  }
+  merged.enabled = typeof record.enabled === "boolean" ? record.enabled : existing?.enabled;
+  return merged;
+}
+
+function mergeSearchKeys(rawSearch: unknown, existing: SearchConfig): SearchConfig {  const record = asRecord(rawSearch);
   if (!record) return existing;
   const copy: Record<string, unknown> = { ...record };
   if (record.apiKey === null) {
@@ -271,13 +408,16 @@ function openSse(res: http.ServerResponse): void {
     "X-Accel-Buffering": "no",
     "Content-Encoding": "identity",
   });
+  // Send each event immediately instead of letting TCP coalesce small writes.
+  res.socket?.setNoDelay(true);
+  res.flushHeaders();
   res.write(": connected\n\n");
 }
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
-  let workspace = path.resolve(options.workspace);
-  const stat = fs.statSync(workspace);
-  if (!stat.isDirectory()) throw new Error(`Workspace is not a directory: ${workspace}`);
+  let defaultWorkspace = path.resolve(options.workspace);
+  const stat = fs.statSync(defaultWorkspace);
+  if (!stat.isDirectory()) throw new Error(`Workspace is not a directory: ${defaultWorkspace}`);
   const host = options.host ?? "127.0.0.1";
   const readOnly = options.readOnly === true;
   const home = windclawHome();
@@ -288,12 +428,51 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   let config = loadConfig();
   const version = packageVersion();
   const controllers = new Set<AbortController>();
+  // The chat stream's controller, keyed by session, so any page (or the QQ
+  // bot's stop path) can interrupt a turn that outlived its original stream.
+  const sessionControllers = new Map<string, AbortController>();
+  // Web clients watching for session changes made outside their own stream
+  // (QQ bot turns run in the background).
+  const sessionWatchers = new Set<http.ServerResponse>();
+  const broadcastEvent = (event: string, data: unknown): void => {
+    for (const watcher of sessionWatchers) {
+      try {
+        watcher.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        // A dead watcher is cleaned up by its close handler.
+      }
+    }
+  };
+  const broadcastSession = (session: StoredSession): void => {
+    broadcastEvent("session", toSessionMeta(session));
+  };
+  const broadcastAgentEvent = (sessionId: string, event: AgentEvent): void => {
+    broadcastEvent("agent", { sessionId, event });
+  };
+  const broadcastTurn = (sessionId: string, running: boolean): void => {
+    broadcastEvent("turn", { sessionId, running });
+  };
+  const activeSessionIds = new Set<string>();
+  // A QQ turn has no chat stream of its own: mirror its progress and running
+  // state to every connected page, and treat it like a web turn for the
+  // guards that keep two turns off one session.
+  const qqHooks = {
+    onAgentEvent: (sessionId: string, event: AgentEvent): void => {
+      broadcastAgentEvent(sessionId, event);
+    },
+    onTurnState: (sessionId: string, running: boolean): void => {
+      if (running) activeSessionIds.add(sessionId);
+      else activeSessionIds.delete(sessionId);
+      broadcastTurn(sessionId, running);
+    },
+  };
+  startQqBot(config, undefined, broadcastSession, qqHooks);
 
   const bootstrap = (): Record<string, unknown> => ({
     version,
     configPath: configPath(),
     home,
-    workspace,
+    workspace: defaultWorkspace,
     readOnly,
     writesEnabled: config.allowWrite && !readOnly,
     configExists: fs.existsSync(configPath()),
@@ -301,6 +480,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     presets: publicPresets(),
     searchBackends: SEARCH_BACKENDS,
     sessions: sessions.list(),
+    // A page that opens mid-turn can attach to the running turn's progress.
+    running: [...activeSessionIds],
   });
 
   const handleSettings = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -311,11 +492,26 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       search: mergeSearchKeys(body.search, config.search),
       allowWrite:
         typeof body.allowWrite === "boolean" ? body.allowWrite : config.allowWrite,
+      allowShell:
+        typeof body.allowShell === "boolean" ? body.allowShell : config.allowShell,
+      allowBrowser:
+        typeof body.allowBrowser === "boolean" ? body.allowBrowser : config.allowBrowser,
+      browserHeadless:
+        typeof body.browserHeadless === "boolean" ? body.browserHeadless : config.browserHeadless,
+      shellTimeoutSeconds:
+        typeof body.shellTimeoutSeconds === "number"
+          ? body.shellTimeoutSeconds
+          : config.shellTimeoutSeconds,
       maxSteps: typeof body.maxSteps === "number" ? body.maxSteps : config.maxSteps,
       systemPromptExtra:
         typeof body.systemPromptExtra === "string"
           ? body.systemPromptExtra
           : config.systemPromptExtra,
+      systemIdentity:
+        typeof body.systemIdentity === "string"
+          ? body.systemIdentity
+          : config.systemIdentity,
+      qqbot: mergeQqbotSecrets(body.qqbot, config.qqbot),
       defaultProvider:
         typeof body.defaultProvider === "string" ? body.defaultProvider : config.defaultProvider,
       defaultModel:
@@ -325,6 +521,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const next = normalizeConfig(nextRaw);
     saveConfig(next);
     config = next;
+    startQqBot(config, undefined, broadcastSession, qqHooks);
     return { ok: true, config: summarizeConfig(config) };
   };
 
@@ -336,13 +533,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     return value;
   };
 
-  const handleWorkspace = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    if (controllers.size > 0) {
-      throw new HttpError(409, "Stop the current response before changing the workspace.");
-    }
-    const input = stringField(body, "path", { max: 4096 });
-    if (!input) throw new HttpError(400, "Enter a workspace folder.");
-    const target = path.resolve(workspace, expandHome(input));
+  const resolveWorkspacePath = (input: string, base: string): string => {
+    const value = input.trim();
+    if (!value) throw new HttpError(400, "Enter a workspace folder.");
+    const target = path.resolve(base, expandHome(value));
     let info: fs.Stats;
     try {
       info = fs.statSync(target);
@@ -355,6 +549,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     } catch {
       throw new HttpError(400, `Cannot read folder: ${target}`);
     }
+    return target;
+  };
+
+  const handleWorkspace = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const input = stringField(body, "path", { max: 4096 });
+    const target = resolveWorkspacePath(input, defaultWorkspace);
     const next: AppConfig = { ...config, workspace: target };
     try {
       saveConfig(next);
@@ -362,8 +562,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       throw new HttpError(500, `Could not save the workspace: ${errorMessage(error)}`);
     }
     config = next;
-    workspace = target;
-    return { ok: true, workspace, home: windclawHome() };
+    defaultWorkspace = target;
+    return { ok: true, workspace: defaultWorkspace, home: windclawHome() };
+  };
+
+  const handleWorkspaceValidate = async (
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const input = stringField(body, "path", { max: 4096 });
+    const base = stringField(body, "base", { max: 4096 }) || defaultWorkspace;
+    const target = resolveWorkspacePath(input, base);
+    return { ok: true, workspace: target };
   };
 
   const handleModels = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -464,6 +673,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     const requestedProviderId = stringField(body, "providerId") || undefined;
     const requestedModel = stringField(body, "model", { max: 200 });
     const requestedSessionId = stringField(body, "sessionId");
+    const requestedWorkspace = stringField(body, "workspace", { max: 4096 });
+    const requestedMessageId = stringField(body, "messageId", { max: 64 });
     const provider = providerFor(config, requestedProviderId);
     if (!provider) {
       throw new HttpError(
@@ -522,16 +733,50 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (!found) throw new HttpError(404, "Session not found.");
       session = found;
     } else {
-      session = sessions.create(provider.id, model);
+      const initialWorkspace = requestedWorkspace
+        ? resolveWorkspacePath(requestedWorkspace, defaultWorkspace)
+        : defaultWorkspace;
+      session = sessions.create(provider.id, model, initialWorkspace);
+      // A new chat can carry its own agent-behavior settings from the chat
+      // settings dialog; existing sessions are edited through PATCH instead.
+      if (asRecord(body.agentSettings)) {
+        session.agentSettings = normalizeAgentSettings(body.agentSettings as Record<string, unknown>);
+      }
+    }
+    if (activeSessionIds.has(session.id)) {
+      throw new HttpError(409, "This conversation is already responding. Stop it before sending another message.");
     }
     session.providerId = provider.id;
     session.model = model;
+    // Per-session agent settings override the global defaults for this turn.
+    const agentSettings = session.agentSettings;
+    const effectiveConfig = agentSettings
+      ? {
+          ...config,
+          allowWrite: agentSettings.allowWrite,
+          allowShell: agentSettings.allowShell,
+          allowBrowser: agentSettings.allowBrowser,
+          shellTimeoutSeconds: agentSettings.shellTimeoutSeconds,
+          systemIdentity: agentSettings.systemIdentity ?? config.systemIdentity,
+          systemPromptExtra: agentSettings.systemPromptExtra ?? config.systemPromptExtra,
+        }
+      : config;
+    const runWorkspace = resolveWorkspacePath(
+      session.workspace || defaultWorkspace,
+      defaultWorkspace,
+    );
+    session.workspace = runWorkspace;
 
     const parts: ChatMessage["parts"] = [];
     if (text) parts.push({ type: "text", text });
     parts.push(...images);
+    const clientMessageId =
+      /^[a-f0-9]{16}$/.test(requestedMessageId) &&
+      !session.messages.some((message) => message.id === requestedMessageId)
+        ? requestedMessageId
+        : randomId(8);
     const userMessage: ChatMessage = {
-      id: randomId(8),
+      id: clientMessageId,
       role: "user",
       parts,
       createdAt: Date.now(),
@@ -554,6 +799,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     let clientGone = false;
     const controller = new AbortController();
     controllers.add(controller);
+    sessionControllers.set(session.id, controller);
+    activeSessionIds.add(session.id);
     const heartbeat = setInterval(() => {
       if (!finished && !clientGone) {
         try {
@@ -575,17 +822,25 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     const onClose = (): void => {
       if (finished) return;
+      // A refresh drops the stream but not the turn; progress keeps going out
+      // to the session watchers, and stopping is an explicit request.
       clientGone = true;
-      controller.abort();
     };
     res.on("close", onClose);
 
     send("session", toSessionMeta(session));
+    broadcastTurn(session.id, true);
 
     const emit = (event: AgentEvent): void => {
+      // Mirror progress to every page watching the session: another tab, or
+      // this one after a refresh.
+      broadcastAgentEvent(session.id, event);
       switch (event.type) {
         case "delta":
           send("delta", { stepId: event.stepId, text: event.text });
+          break;
+        case "reasoning":
+          send("reasoning", { stepId: event.stepId, text: event.text });
           break;
         case "search":
           send("search", {
@@ -600,8 +855,33 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         case "notice":
           send("notice", { message: event.message });
           break;
+        case "compacted":
+          send("compacted", {
+            summary: event.summary,
+            throughMessageId: event.throughMessageId,
+            tokensBefore: event.tokensBefore,
+            tokensAfter: event.tokensAfter,
+          });
+          break;
         case "assistant":
           send("assistant", { message: event.message });
+          break;
+        case "elevation":
+          send("elevation", {
+            id: event.id,
+            path: event.path,
+            action: event.action,
+            callId: event.callId,
+          });
+          break;
+        case "tool_args":
+          send("tool_args", {
+            stepId: event.stepId,
+            callId: event.callId,
+            index: event.index,
+            name: event.name,
+            args: event.args,
+          });
           break;
         case "tool_start":
           send("tool_start", {
@@ -609,6 +889,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             name: event.name,
             args: event.args,
             title: event.title,
+            streaming: event.streaming,
+          });
+          break;
+        case "tool_output":
+          send("tool_output", {
+            callId: event.callId,
+            name: event.name,
+            chunk: event.chunk,
           });
           break;
         case "tool_end":
@@ -618,7 +906,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             isError: event.isError,
             summary: event.summary,
             content: event.content,
+            display: event.display,
             images: event.images,
+            streaming: event.streaming,
           });
           break;
         case "tool_message":
@@ -630,19 +920,53 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
     };
 
+    // When a web-session turn needs access outside its workspace, surface an
+    // inline approval card in the chat. Approving grants the closest
+    // directory for the rest of the session (persisted in grantedRoots).
+    const onElevation = async (request: {
+      path: string;
+      action: string;
+      callId?: string;
+    }): Promise<boolean> => {
+      const sessionKey = `web:${session.id}`;
+      const { id, wait } = requestElevation({
+        sessionKey,
+        path: request.path,
+        action: request.action,
+      });
+      emit({
+        type: "elevation",
+        id,
+        path: request.path,
+        action: request.action,
+        callId: request.callId,
+      });
+      const approved = await wait;
+      if (approved) {
+        const root = grantRootForPath(request.path.split("\n")[0] ?? request.path);
+        session.grantedRoots ??= [];
+        if (!session.grantedRoots.some((existing) => existing.toLowerCase() === root.toLowerCase())) {
+          session.grantedRoots.push(root);
+          sessions.save(session);
+        }
+      }
+      return approved;
+    };
+
     let result: RunAgentResult | undefined;
     try {
       result = await runAgent({
         session,
-        config,
+        config: effectiveConfig,
         provider: effectiveProvider,
         model,
-        workspace,
+        workspace: runWorkspace,
         readOnly,
         sessions,
         media,
         emit,
         signal: controller.signal,
+        onElevation,
       });
     } catch (error) {
       if (!clientGone) {
@@ -656,6 +980,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     } finally {
       clearInterval(heartbeat);
       controllers.delete(controller);
+      sessionControllers.delete(session.id);
+      activeSessionIds.delete(session.id);
+      cancelElevationsForSession(`web:${session.id}`);
+      broadcastTurn(session.id, false);
     }
 
     if (!clientGone && !res.writableEnded) {
@@ -688,6 +1016,25 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       sendJson(res, 200, bootstrap());
       return;
     }
+    if (pathname === "/api/session-events" && method === "GET") {
+      // A broadcast channel for sessions changed outside this client's own
+      // chat stream (QQ bot turns). Each connected tab receives `session`
+      // events with the same meta shape the chat stream sends.
+      openSse(res);
+      sessionWatchers.add(res);
+      const ping = setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          // The close handler cleans up.
+        }
+      }, 25_000);
+      res.on("close", () => {
+        clearInterval(ping);
+        sessionWatchers.delete(res);
+      });
+      return;
+    }
     if (pathname === "/api/settings" && method === "POST") {
       const body = await readJson(req, 4 * 1024 * 1024);
       sendJson(res, 200, await handleSettings(body));
@@ -696,6 +1043,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (pathname === "/api/workspace" && method === "POST") {
       const body = await readJson(req, 64 * 1024);
       sendJson(res, 200, await handleWorkspace(body));
+      return;
+    }
+    if (pathname === "/api/workspace/validate" && method === "POST") {
+      const body = await readJson(req, 64 * 1024);
+      sendJson(res, 200, await handleWorkspaceValidate(body));
+      return;
+    }
+    if (pathname === "/api/fs/list" && method === "POST") {
+      const body = await readJson(req, 64 * 1024);
+      sendJson(res, 200, listDirectories(stringField(body, "path", { max: 1024 })));
       return;
     }
     if (pathname === "/api/preferences" && method === "POST") {
@@ -716,6 +1073,27 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (pathname === "/api/media" && method === "POST") {
       const body = await readJson(req, 12 * 1024 * 1024);
       sendJson(res, 201, await handleUpload(body));
+      return;
+    }
+    const askMatch = /^\/api\/asks\/([a-zA-Z0-9_.-]+)\/answer$/.exec(pathname);
+    if (askMatch && method === "POST") {
+      const body = await readJson(req, 64 * 1024);
+      const answer = stringField(body, "answer", { max: 20_000, trim: false }).trim();
+      if (!answer) throw new HttpError(400, "An answer is required.");
+      if (!answerAsk(askMatch[1]!, answer)) {
+        throw new HttpError(404, "There is no pending question with that id.");
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    const elevationMatch = /^\/api\/elevations\/([a-zA-Z0-9_.-]+)\/resolve$/.exec(pathname);
+    if (elevationMatch && method === "POST") {
+      const body = await readJson(req, 8 * 1024);
+      const approved = body.approved === true;
+      if (!resolveElevation(elevationMatch[1]!, approved)) {
+        throw new HttpError(404, "There is no pending access request with that id.");
+      }
+      sendJson(res, 200, { ok: true, approved });
       return;
     }
     if (pathname === "/api/chat" && method === "POST") {
@@ -751,6 +1129,53 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return;
     }
 
+    const revertMatch = /^\/api\/sessions\/([a-f0-9]{16})\/revert$/.exec(pathname);
+    if (revertMatch && method === "POST") {
+      const id = sessionIdFromMatch(revertMatch);
+      const body = await readJson(req, 32 * 1024);
+      if (activeSessionIds.has(id)) {
+        throw new HttpError(409, "Stop the current response before reverting this conversation.");
+      }
+      const session = sessions.get(id);
+      if (!session) throw new HttpError(404, "Session not found.");
+      const messageId = stringField(body, "messageId", { max: 64 });
+      if (!messageId) throw new HttpError(400, "A message id is required.");
+      const index = session.messages.findIndex((message) => message.id === messageId);
+      if (index === -1) throw new HttpError(404, "That message is no longer in this conversation.");
+      const removed = session.messages[index]!;
+      if (removed.role !== "user") {
+        throw new HttpError(400, "Conversations can only be reverted to a user message.");
+      }
+      // Keep only the messages before the chosen turn; the chosen turn is returned
+      // to the client so it can be edited and sent again.
+      session.messages = session.messages.slice(0, index);
+      if (session.compaction) {
+        const kept = new Set(session.messages.map((message) => message.id));
+        if (!kept.has(session.compaction.throughMessageId)) delete session.compaction;
+      }
+      if (session.messages.length === 0) session.title = "New chat";
+      sessions.save(session);
+      sendJson(res, 200, {
+        session,
+        meta: toSessionMeta(session),
+        removed,
+      });
+      return;
+    }
+
+    // Stop a running turn from any page (or after a refresh, when the page
+    // that started it no longer has a stream to close).
+    const stopMatch = /^\/api\/sessions\/([a-f0-9]{16})\/stop$/.exec(pathname);
+    if (stopMatch && method === "POST") {
+      const id = sessionIdFromMatch(stopMatch);
+      if (!sessions.get(id)) throw new HttpError(404, "Session not found.");
+      const controller = sessionControllers.get(id);
+      if (controller) controller.abort();
+      const stoppedQq = stopQqBotTurn(id);
+      sendJson(res, 200, { ok: true, stopped: Boolean(controller) || stoppedQq });
+      return;
+    }
+
     const sessionMatch = /^\/api\/sessions\/([a-f0-9]{16})$/.exec(pathname);
     if (sessionMatch) {
       const id = sessionIdFromMatch(sessionMatch);
@@ -761,6 +1186,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return;
       }
       if (method === "DELETE") {
+        if (activeSessionIds.has(id)) {
+          throw new HttpError(409, "Stop the current response before deleting this conversation.");
+        }
         const removed = sessions.delete(id);
         if (!removed) throw new HttpError(404, "Session not found.");
         sendJson(res, 200, { ok: true });
@@ -768,10 +1196,64 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
       if (method === "PATCH") {
         const body = await readJson(req, 32 * 1024);
-        const title = stringField(body, "title", { max: 100 });
-        if (!title) throw new HttpError(400, "A title is required.");
-        const session = sessions.rename(id, title);
+        const session = sessions.get(id);
         if (!session) throw new HttpError(404, "Session not found.");
+        if (activeSessionIds.has(id)) {
+          throw new HttpError(409, "Stop the current response before changing this conversation.");
+        }
+        let changed = false;
+        if (Object.prototype.hasOwnProperty.call(body, "title")) {
+          const title = stringField(body, "title", { max: 100 });
+          if (!title) throw new HttpError(400, "A title is required.");
+          session.title = titleFromText(title) || "New chat";
+          changed = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(body, "workspace")) {
+          const raw = body.workspace;
+          if (raw === null || raw === "") {
+            session.workspace = defaultWorkspace;
+          } else if (typeof raw === "string") {
+            session.workspace = resolveWorkspacePath(
+              raw,
+              session.workspace || defaultWorkspace,
+            );
+          } else {
+            throw new HttpError(400, "Workspace must be a folder path or null.");
+          }
+          changed = true;
+        }
+        if (
+          Object.prototype.hasOwnProperty.call(body, "model") ||
+          Object.prototype.hasOwnProperty.call(body, "providerId")
+        ) {
+          const providerId = stringField(body, "providerId", { max: 200 });
+          if (providerId && !config.providers.some((item) => item.id === providerId)) {
+            throw new HttpError(400, "Choose a configured provider first.");
+          }
+          const model = stringField(body, "model", { max: 200 });
+          if (!model) throw new HttpError(400, "A model is required.");
+          if (providerId) session.providerId = providerId;
+          session.model = model;
+          changed = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(body, "agentSettings")) {
+          if (body.agentSettings === null) {
+            // Clear overrides: the session follows the global settings again.
+            delete session.agentSettings;
+            changed = true;
+          } else if (asRecord(body.agentSettings)) {
+            session.agentSettings = normalizeAgentSettings(
+              body.agentSettings as Record<string, unknown>,
+            );
+            changed = true;
+          } else {
+            throw new HttpError(400, "Agent settings must be an object or null.");
+          }
+        }
+        if (!changed) {
+          throw new HttpError(400, "Provide a title, workspace, model, or agent settings.");
+        }
+        sessions.save(session);
         sendJson(res, 200, { session: toSessionMeta(session) });
         return;
       }
@@ -851,6 +1333,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     close: async () => {
       for (const controller of controllers) controller.abort();
       controllers.clear();
+      for (const controller of sessionControllers.values()) controller.abort();
+      sessionControllers.clear();
+      stopAllBackgroundJobs();
+      stopAllAsks();
+      stopAllElevations();
+      stopQqBot();
+      await stopBrowser();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();

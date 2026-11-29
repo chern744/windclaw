@@ -13,6 +13,7 @@ const PNG_1X1 =
 
 interface ChatRequest {
   model?: string;
+  system?: string;
   messages?: Array<{ role?: string; content?: unknown }>;
   tools?: Array<{ function?: { name?: string } }>;
   stream?: boolean;
@@ -90,11 +91,6 @@ async function startMockProvider(): Promise<MockProvider> {
         if (/\bblock\b/i.test(lastUserText)) {
           await new Promise<void>((resolve) => setTimeout(resolve, 400));
         }
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        });
         const last = messages[messages.length - 1];
         const hasImage =
           Array.isArray(last?.content) &&
@@ -105,6 +101,55 @@ async function startMockProvider(): Promise<MockProvider> {
               (part as { type?: string }).type === "image_url",
           );
         const usedTools = messages.some((message) => message.role === "tool");
+        const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+        const summaryRequest = !hasTools;
+        const summaryPresent = messages.some(
+          (message) =>
+            typeof message.content === "string" &&
+            message.content.includes("Summary of the earlier conversation"),
+        );
+
+        if (hasTools && /\boverflow\b/i.test(lastUserText) && !summaryPresent) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                message:
+                  "This model's maximum context length is 8000 tokens. Please reduce the length of the messages.",
+              },
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+
+        if (summaryRequest) {
+          writeSse(res, [
+            {
+              id: "mock",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    content:
+                      "Summary: the user greeted the assistant; the assistant replied with mock markdown.",
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 40, completion_tokens: 14 },
+            },
+            "[DONE]",
+          ]);
+          return;
+        }
 
         if (hasImage) {
           writeSse(res, [
@@ -122,27 +167,48 @@ async function startMockProvider(): Promise<MockProvider> {
         }
 
         if (!usedTools) {
-          const args = JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
-          writeSse(res, [
-            {
-              id: "mock",
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    role: "assistant",
-                    tool_calls: [
-                      {
-                        index: 0,
-                        id: "call_mock_1",
-                        type: "function",
-                        function: { name: "write", arguments: args },
-                      },
-                    ],
+          const wantsAsk = /\bask\b/i.test(lastUserText);
+          const wantsOutside = /\boutside\b/i.test(lastUserText);
+          const args = wantsAsk
+            ? JSON.stringify({
+                question: "Which flavor should the demo use?",
+                choices: ["Vanilla", "Chocolate"],
+              })
+            : wantsOutside
+              ? JSON.stringify({ path: "../outside-elev/x.txt", content: "granted write\n" })
+              : JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
+          const toolName = wantsAsk ? "ask_user" : "write";
+          const callId = wantsAsk ? "call_mock_ask" : "call_mock_1";
+          const fragments = args.match(/[\s\S]{1,8}/g) ?? [args];
+          for (let index = 0; index < fragments.length; index += 1) {
+            res.write(
+              `data: ${JSON.stringify({
+                id: "mock",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: "assistant",
+                      tool_calls: [
+                        {
+                          index: 0,
+                          ...(index === 0 ? { id: callId, type: "function" } : {}),
+                          function: {
+                            ...(index === 0 ? { name: toolName } : {}),
+                            arguments: fragments[index],
+                          },
+                        },
+                      ],
+                    },
                   },
-                },
-              ],
-            },
+                ],
+              })}\n\n`,
+            );
+            // Space the fragments out so the time-throttled argument previews
+            // actually fire more than once.
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          }
+          writeSse(res, [
             {
               choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
             },
@@ -303,6 +369,10 @@ test("server integration", async (t) => {
           providers: Array<Record<string, unknown>>;
           search: { backend: string; hasKey: boolean; keyHint?: string };
           allowWrite: boolean;
+          allowShell: boolean;
+          allowBrowser: boolean;
+          browserHeadless: boolean;
+          shellTimeoutSeconds: number;
           maxSteps: number;
           defaultProvider?: string;
           defaultModel?: string;
@@ -324,6 +394,10 @@ test("server integration", async (t) => {
           ],
           search: { backend: "tavily", apiKey: "tvly-test-9876", maxResults: 4 },
           allowWrite: true,
+          allowShell: true,
+          allowBrowser: false,
+          browserHeadless: true,
+          shellTimeoutSeconds: 900,
           maxSteps: 6,
           systemPromptExtra: "Be brief.",
           defaultProvider: "mock",
@@ -342,6 +416,10 @@ test("server integration", async (t) => {
       assert.equal(result.body.config.search.keyHint, "…9876");
       assert.equal(JSON.stringify(result.body).includes("tvly-test-9876"), false);
       assert.equal(result.body.config.maxSteps, 6);
+      assert.equal(result.body.config.allowShell, true);
+      assert.equal(result.body.config.allowBrowser, false);
+      assert.equal(result.body.config.browserHeadless, true);
+      assert.equal(result.body.config.shellTimeoutSeconds, 900);
       assert.equal(result.body.config.defaultProvider, "mock");
       assert.equal(result.body.config.defaultModel, "mock-chat");
 
@@ -465,10 +543,46 @@ test("server integration", async (t) => {
       assert.equal(starts.length, 1);
       assert.equal(starts[0]?.name, "write");
       assert.equal(starts[0]?.callId, "call_mock_1");
+      // write no longer replays its body after writing; the content reached
+      // the UI live through tool_args previews instead.
+      assert.notEqual(starts[0]?.streaming, true);
+
+      // Argument previews arrive while the model is still generating the call,
+      // carry the call id and step, and decode a growing prefix of the content.
+      const previews = eventsOf(result.events, "tool_args");
+      assert.ok(previews.length >= 2, `expected growing previews, got ${previews.length}`);
+      assert.ok(previews.every((event) => event.callId === "call_mock_1"));
+      assert.ok(previews.every((event) => event.name === "write"));
+      assert.ok(previews.every((event) => typeof event.stepId === "string"));
+      const stepIds = new Set(previews.map((event) => event.stepId));
+      assert.equal(stepIds.size, 1, "previews belong to one step");
+      const previewContents = previews
+        .map((event) => (event.args as { content?: string } | undefined)?.content)
+        .filter((value): value is string => typeof value === "string");
+      assert.ok(previewContents.length >= 2);
+      // A preview can fire before the content field itself grows (while the
+      // path is still streaming), so require prefixes and visible growth
+      // rather than a strict increase on every event.
+      assert.ok(new Set(previewContents).size >= 2, "content grows across previews");
+      for (const value of previewContents) {
+        assert.ok(
+          "hello from mock\n".startsWith(value),
+          "each preview is a prefix of the finished content",
+        );
+      }
+      assert.equal(previewContents[previewContents.length - 1], "hello from mock\n");
+      // Ordering: the card is previewed before its call starts.
+      const order = result.events.map((event) => event.event);
+      assert.ok(order.indexOf("tool_args") < order.indexOf("tool_start"));
+
+      const outputs = eventsOf(result.events, "tool_output");
+      assert.equal(outputs.length, 0, "write should not emit tool_output");
 
       const ends = eventsOf(result.events, "tool_end");
       assert.equal(ends.length, 1);
       assert.equal(ends[0]?.isError, false);
+      assert.notEqual(ends[0]?.streaming, true);
+      assert.equal(ends[0]?.display, "hello from mock\n");
       assert.match(String(ends[0]?.content), /Created hello\.txt/);
       assert.match(String(ends[0]?.summary), /created/);
 
@@ -508,6 +622,328 @@ test("server integration", async (t) => {
       assert.ok(toolNames.includes("read"));
     });
 
+    await t.test("the agent asks the user mid-turn and continues with the reply", async () => {
+      // Unlike chat(), this reads the stream incrementally: the turn blocks on
+      // ask_user until the answer is posted from this side.
+      const response = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "ask me a question",
+          providerId: "mock",
+          model: "mock-chat",
+          images: [],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      assert.equal(response.status, 200);
+
+      const events: ParsedEvent[] = [];
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let answered = false;
+      let sawDone = false;
+      while (!sawDone) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index: number;
+        while ((index = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          let event = "message";
+          const dataLines: string[] = [];
+          for (const line of block.replace(/\r\n/g, "\n").split("\n")) {
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+          }
+          if (dataLines.length === 0) continue;
+          const data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          events.push({ event, data });
+          if (event === "tool_start" && data.name === "ask_user" && !answered) {
+            answered = true;
+            const askId = String(data.callId ?? "");
+            assert.ok(askId, "ask_user tool_start carries a call id");
+            const answer = await api<{ ok: boolean }>(
+              base,
+              `/api/asks/${encodeURIComponent(askId)}/answer`,
+              { method: "POST", body: { answer: "vanilla" } },
+            );
+            assert.equal(answer.status, 200);
+            assert.equal(answer.body.ok, true);
+          }
+          if (event === "done") sawDone = true;
+        }
+      }
+      assert.ok(answered, "the mock asked the user a question");
+      assert.ok(sawDone, "the turn finished after the answer");
+
+      const ends = events.filter(
+        (event) => event.event === "tool_end" && event.data.name === "ask_user",
+      );
+      assert.equal(ends.length, 1);
+      assert.equal(ends[0]!.data.isError, false);
+      assert.equal(ends[0]!.data.display, "vanilla");
+      assert.match(String(ends[0]!.data.content), /vanilla/);
+      assert.ok(ends[0]!.data.summary === "answered");
+
+      // The second provider request carries the user's reply as a tool result.
+      assert.ok(mock.state.chatRequests.length >= 2);
+      // Requests accumulate across subtests; the ask flow's follow-up is the
+      // most recent one.
+      const followUp = JSON.stringify(mock.state.chatRequests.at(-1));
+      assert.match(followUp, /vanilla/);
+
+      // Unknown or already-consumed ask ids are rejected.
+      const repeat = await api(base, `/api/asks/${encodeURIComponent("call_missing")}/answer`, {
+        method: "POST",
+        body: { answer: "x" },
+      });
+      assert.equal(repeat.status, 404);
+    });
+
+    await t.test("qqbot settings mask the secret and update the bootstrap", async () => {
+      const save = await api<{
+        ok: boolean;
+        config: {
+          qqbot: { appId: string; hasSecret: boolean; secretHint?: string; owner?: string; enabled: boolean };
+        };
+      }>(base, "/api/settings", {
+        method: "POST",
+        body: {
+          qqbot: { appId: "123456789", appSecret: "qq-secret-abcdef", owner: "owner-openid", enabled: false },
+        },
+      });
+      assert.equal(save.status, 200);
+      assert.equal(save.body.config.qqbot.appId, "123456789");
+      assert.equal(save.body.config.qqbot.hasSecret, true);
+      assert.equal(save.body.config.qqbot.secretHint, "…cdef");
+      assert.equal(save.body.config.qqbot.owner, "owner-openid");
+      // Disabled so the server never touches the real gateway from tests.
+      assert.equal(save.body.config.qqbot.enabled, false);
+      assert.equal(JSON.stringify(save.body).includes("qq-secret-abcdef"), false);
+
+      // A blank secret keeps the saved one; null clears it.
+      const keep = await api<{ config: { qqbot: { hasSecret: boolean } } }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", owner: "owner-openid", enabled: false } },
+      });
+      assert.equal(keep.status, 200);
+      assert.equal(keep.body.config.qqbot.hasSecret, true);
+      const cleared = await api<{ config: { qqbot: { hasSecret: boolean; enabled: boolean } } }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", appSecret: null, owner: "owner-openid", enabled: false } },
+      });
+      assert.equal(cleared.status, 200);
+      assert.equal(cleared.body.config.qqbot.hasSecret, false);
+      assert.equal(cleared.body.config.qqbot.enabled, false);
+    });
+
+    await t.test("fs list serves the in-web folder picker", async () => {
+      const dir = path.join(workspace, "picker-test");
+      fs.mkdirSync(path.join(dir, "nested"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "file.txt"), "x");
+
+      const listed = await api<{
+        path: string;
+        parent: string;
+        home: string;
+        directories: string[];
+        truncated?: boolean;
+      }>(base, "/api/fs/list", { method: "POST", body: { path: dir } });
+      assert.equal(listed.status, 200);
+      assert.equal(listed.body.path, dir);
+      assert.equal(listed.body.parent, workspace);
+      assert.ok(listed.body.directories.includes("nested"));
+      assert.ok(!listed.body.directories.some((name) => name.includes("file.txt")));
+      assert.ok(listed.body.home);
+
+      const missing = await api(base, "/api/fs/list", {
+        method: "POST",
+        body: { path: path.join(workspace, "does-not-exist") },
+      });
+      assert.equal(missing.status, 400);
+
+      // An empty path starts the picker: drives on Windows, home elsewhere.
+      const start = await api<{ path: string; drives?: string[] }>(base, "/api/fs/list", {
+        method: "POST",
+        body: { path: "" },
+      });
+      assert.equal(start.status, 200);
+      if (process.platform === "win32") {
+        assert.equal(start.body.path, "");
+        assert.ok((start.body.drives ?? []).some((drive) => drive.startsWith("C:\\")));
+      } else {
+        assert.equal(start.body.path, os.homedir());
+      }
+
+      // The tilde form works for the input's "~" values.
+      const tilde = await api<{ path: string }>(base, "/api/fs/list", {
+        method: "POST",
+        body: { path: "~" },
+      });
+      assert.equal(tilde.status, 200);
+      assert.equal(tilde.body.path, os.homedir());
+    });
+
+    await t.test("a web turn can request and receive elevation mid-turn", async () => {
+      const response = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "write outside the workspace",
+          providerId: "mock",
+          model: "mock-chat",
+          images: [],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      assert.equal(response.status, 200);
+
+      const events: ParsedEvent[] = [];
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let elevationId = "";
+      let sawDone = false;
+      while (!sawDone) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index: number;
+        while ((index = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          let event = "message";
+          const dataLines: string[] = [];
+          for (const line of block.replace(/\r\n/g, "\n").split("\n")) {
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+          }
+          if (dataLines.length === 0) continue;
+          const data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          events.push({ event, data });
+          if (event === "elevation" && !elevationId) {
+            elevationId = String(data.id ?? "");
+            assert.match(String(data.path ?? ""), /outside-elev/);
+            const resolution = await api<{ ok: boolean; approved: boolean }>(
+              base,
+              `/api/elevations/${encodeURIComponent(elevationId)}/resolve`,
+              { method: "POST", body: { approved: true } },
+            );
+            assert.equal(resolution.status, 200);
+            assert.equal(resolution.body.approved, true);
+          }
+          if (event === "done") sawDone = true;
+        }
+      }
+      assert.ok(elevationId, "the turn surfaced an elevation request");
+      assert.ok(sawDone, "the turn finished after approval");
+
+      // This turn ran in its own session — capture its id from the stream.
+      const sessionEvent = events.find((event) => event.event === "session");
+      const elevationSessionId = String(sessionEvent?.data.id ?? "");
+      assert.match(elevationSessionId, /^[a-f0-9]{16}$/);
+
+      const ends = events.filter((event) => event.event === "tool_end");
+      assert.equal(ends.length, 1);
+      assert.equal(ends[0]!.data.isError, false);
+      assert.match(String(ends[0]!.data.content), /outside-elev/);
+
+      // The approved write landed outside the workspace…
+      const grantedFile = path.resolve(workspace, "..", "outside-elev", "x.txt");
+      assert.equal(fs.readFileSync(grantedFile, "utf8"), "granted write\n");
+      // …and the granted root is persisted on the session.
+      const sessionJson = JSON.parse(
+        fs.readFileSync(path.join(home, "sessions", `${elevationSessionId}.json`), "utf8"),
+      ) as { grantedRoots?: string[] };
+      assert.ok(
+        (sessionJson.grantedRoots ?? []).some((root) => root.includes("outside-elev")),
+        `expected the granted root on the session, got ${JSON.stringify(sessionJson.grantedRoots)}`,
+      );
+
+      // Unknown elevation ids are rejected.
+      const repeat = await api(base, `/api/elevations/${encodeURIComponent("nope")}/resolve`, {
+        method: "POST",
+        body: { approved: true },
+      });
+      assert.equal(repeat.status, 404);
+    });
+
+    await t.test("a custom agent identity replaces the system prompt's first line", async () => {
+      const saved = await api<{ ok: boolean }>(base, "/api/settings", {
+        method: "POST",
+        body: { systemIdentity: "You are TestBot, a terse pirate." },
+      });
+      assert.equal(saved.status, 200);
+      const result = await chat(base, {
+        text: "hello",
+        providerId: "mock",
+        model: "mock-chat",
+        images: [],
+      });
+      assert.equal(result.status, 200);
+      const lastRequest = mock.state.chatRequests.at(-1)!;
+      const systemMessage = (lastRequest.messages ?? []).find(
+        (message) => message.role === "system",
+      );
+      assert.match(String(systemMessage?.content ?? ""), /^You are TestBot, a terse pirate\./);
+      assert.doesNotMatch(String(systemMessage?.content ?? ""), /You are Windclaw/);
+      // Restore the default for later subtests.
+      await api(base, "/api/settings", { method: "POST", body: { systemIdentity: "" } });
+    });
+
+    await t.test("sessions carry per-session agent settings", async () => {
+      // A new chat whose settings disable shell: the provider never sees the tool.
+      const result = await chat(base, {
+        text: "hello",
+        providerId: "mock",
+        model: "mock-chat",
+        images: [],
+        agentSettings: { allowShell: false, shellTimeoutSeconds: 999_999 },
+      });
+      assert.equal(result.status, 200);
+      const last = mock.state.chatRequests.at(-1)!;
+      const toolNames = (last.tools ?? []).map((item) => item.function?.name);
+      assert.ok(!toolNames.includes("shell"), "shell omitted for the restricted session");
+      assert.ok(toolNames.includes("write"), "write stays available");
+      const chatSessionId = String(eventsOf(result.events, "session")[0]?.id ?? "");
+      assert.match(chatSessionId, /^[a-f0-9]{16}$/);
+      const stored = JSON.parse(
+        fs.readFileSync(path.join(home, "sessions", `${chatSessionId}.json`), "utf8"),
+      ) as { agentSettings?: { allowShell: boolean; shellTimeoutSeconds: number } };
+      assert.equal(stored.agentSettings?.allowShell, false);
+      assert.equal(stored.agentSettings?.shellTimeoutSeconds, 3600, "timeout clamped");
+
+      // PATCH the same session: overrides apply and clamp.
+      const patched = await api<{
+        session: { agentSettings: { allowWrite: boolean; shellTimeoutSeconds: number } | null };
+      }>(base, `/api/sessions/${encodeURIComponent(chatSessionId)}`, {
+        method: "PATCH",
+        body: { agentSettings: { allowWrite: false, shellTimeoutSeconds: 5 } },
+      });
+      assert.equal(patched.status, 200);
+      assert.equal(patched.body.session.agentSettings?.allowWrite, false);
+      assert.equal(patched.body.session.agentSettings?.shellTimeoutSeconds, 10);
+
+      // null clears the overrides: the session follows the globals again.
+      const cleared = await api<{ session: { agentSettings?: unknown } }>(
+        base,
+        `/api/sessions/${encodeURIComponent(chatSessionId)}`,
+        { method: "PATCH", body: { agentSettings: null } },
+      );
+      assert.equal(cleared.status, 200);
+      assert.equal(cleared.body.session.agentSettings ?? null, null);
+      const bad = await api(base, `/api/sessions/${encodeURIComponent(chatSessionId)}`, {
+        method: "PATCH",
+        body: { agentSettings: "nope" },
+      });
+      assert.equal(bad.status, 400);
+    });
+
     await t.test("sessions persist, list, load, and delete", async () => {
       const listed = await api<{ sessions: Array<{ id: string; title: string }> }>(base, "/api/sessions");
       assert.equal(listed.status, 200);
@@ -534,6 +970,51 @@ test("server integration", async (t) => {
       });
       assert.equal(renamed.status, 200);
       assert.equal(renamed.body.session.title, "Renamed conversation");
+
+      // Picking a model saves it on the conversation right away, so it
+      // survives a refresh without a message being sent.
+      const remodelled = await api<{
+        session: { providerId?: string; model?: string };
+      }>(base, `/api/sessions/${sessionId}`, {
+        method: "PATCH",
+        body: { providerId: "mock", model: "mock-vision" },
+      });
+      assert.equal(remodelled.status, 200);
+      assert.equal(remodelled.body.session.providerId, "mock");
+      assert.equal(remodelled.body.session.model, "mock-vision");
+      const reloaded = await api<{ session: { model?: string } }>(
+        base,
+        `/api/sessions/${sessionId}`,
+      );
+      assert.equal(reloaded.status, 200);
+      assert.equal(reloaded.body.session.model, "mock-vision");
+
+      const unknownProvider = await api<{ error: string }>(base, `/api/sessions/${sessionId}`, {
+        method: "PATCH",
+        body: { providerId: "nope", model: "mock-vision" },
+      });
+      assert.equal(unknownProvider.status, 400);
+      const missingModel = await api<{ error: string }>(base, `/api/sessions/${sessionId}`, {
+        method: "PATCH",
+        body: { providerId: "mock" },
+      });
+      assert.equal(missingModel.status, 400);
+
+      // Stopping is an explicit request now: a dropped stream (page refresh)
+      // must not kill the turn.
+      const idleStop = await api<{ ok: boolean; stopped: boolean }>(
+        base,
+        `/api/sessions/${sessionId}/stop`,
+        { method: "POST" },
+      );
+      assert.equal(idleStop.status, 200);
+      assert.equal(idleStop.body.stopped, false);
+      const unknownStop = await api<{ error: string }>(
+        base,
+        "/api/sessions/0000000000000000/stop",
+        { method: "POST" },
+      );
+      assert.equal(unknownStop.status, 404);
 
       const removed = await api<{ ok: boolean }>(base, `/api/sessions/${sessionId}`, { method: "DELETE" });
       assert.equal(removed.status, 200);
@@ -574,6 +1055,87 @@ test("server integration", async (t) => {
       assert.ok(done.session.messageCount >= 5);
 
       await api(base, `/api/sessions/${firstSession}`, { method: "DELETE" });
+    });
+
+    await t.test("conversations revert to a user message", async () => {
+      const firstId = "aaaaaaaabbbbbbbb";
+      const secondId = "ccccccccdddddddd";
+      const first = await chat(base, {
+        text: "Create the file",
+        providerId: "mock",
+        model: "mock-chat",
+        messageId: firstId,
+      });
+      assert.equal(first.status, 200);
+      const sessionId = String(eventsOf(first.events, "session")[0]?.id ?? "");
+
+      const second = await chat(base, {
+        text: "Now summarise",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+        messageId: secondId,
+      });
+      assert.equal(second.status, 200);
+
+      const before = await api<{
+        session: { messages: Array<{ id: string; role: string }> };
+      }>(base, `/api/sessions/${sessionId}`);
+      assert.deepEqual(
+        before.body.session.messages.map((message) => message.role),
+        ["user", "assistant", "tool", "assistant", "user", "assistant"],
+      );
+      assert.equal(before.body.session.messages[4]?.id, secondId);
+
+      // Revert to the second user message: it and the reply after it are removed,
+      // and the chosen turn is returned so the client can edit and resend.
+      const reverted = await api<{
+        session: { messages: Array<{ id: string; role: string }>; title: string };
+        removed: { id: string; role: string };
+      }>(base, `/api/sessions/${sessionId}/revert`, {
+        method: "POST",
+        body: { messageId: secondId },
+      });
+      assert.equal(reverted.status, 200);
+      assert.equal(reverted.body.removed.id, secondId);
+      assert.equal(reverted.body.removed.role, "user");
+      assert.deepEqual(
+        reverted.body.session.messages.map((message) => message.role),
+        ["user", "assistant", "tool", "assistant"],
+      );
+
+      const persisted = await api<{
+        session: { messages: Array<{ id: string }> };
+      }>(base, `/api/sessions/${sessionId}`);
+      assert.equal(persisted.body.session.messages.length, 4);
+
+      // Non-user and unknown messages are rejected.
+      const assistantId = persisted.body.session.messages[1]!.id;
+      const notUser = await api<{ error: string }>(base, `/api/sessions/${sessionId}/revert`, {
+        method: "POST",
+        body: { messageId: assistantId },
+      });
+      assert.equal(notUser.status, 400);
+      const unknown = await api<{ error: string }>(base, `/api/sessions/${sessionId}/revert`, {
+        method: "POST",
+        body: { messageId: "ffffffffffffffff" },
+      });
+      assert.equal(unknown.status, 404);
+
+      // Reverting the first turn empties the conversation and resets its title.
+      const emptied = await api<{
+        session: { messages: unknown[]; title: string };
+        removed: { id: string };
+      }>(base, `/api/sessions/${sessionId}/revert`, {
+        method: "POST",
+        body: { messageId: firstId },
+      });
+      assert.equal(emptied.status, 200);
+      assert.equal(emptied.body.removed.id, firstId);
+      assert.equal(emptied.body.session.messages.length, 0);
+      assert.equal(emptied.body.session.title, "New chat");
+
+      await api(base, `/api/sessions/${sessionId}`, { method: "DELETE" });
     });
 
     await t.test("chat sends uploaded images to vision-capable providers", async () => {
@@ -694,12 +1256,174 @@ test("server integration", async (t) => {
       assert.match(disabled.body.error, /disabled/);
     });
 
-    await t.test("workspace can be changed, persisted, and is protected during a run", async () => {
+    await t.test("an overflowing request compacts the history and retries", async () => {
+      const first = await chat(base, {
+        text: `hello ${"context ".repeat(600)}`,
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(first.status, 200);
+      const sessionId = (eventsOf(first.events, "session")[0] as { id: string }).id;
+
+      const requestsBefore = mock.state.chatRequests.length;
+      const result = await chat(base, {
+        text: "overflow now",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(result.status, 200);
+      const compacted = eventsOf(result.events, "compacted");
+      assert.equal(compacted.length, 1);
+      assert.match(String(compacted[0]?.summary), /greeted the assistant/i);
+      assert.equal(eventsOf(result.events, "error").length, 0);
+      const done = eventsOf(result.events, "done")[0] as { error?: string } | undefined;
+      assert.equal(done?.error, undefined);
+
+      const newRequests = mock.state.chatRequests.slice(requestsBefore);
+      assert.ok(newRequests.length >= 3, "overflow, summary, then retry");
+      assert.ok(
+        newRequests.some((request) =>
+          (request.messages ?? []).some(
+            (message) =>
+              typeof message.content === "string" &&
+              message.content.includes("Summary of the earlier conversation"),
+          ),
+        ),
+        "the retried request should carry the summary",
+      );
+
+      const stored = await api<{
+        session: {
+          id: string;
+          messages: Array<{ id: string; role: string }>;
+          compaction?: {
+            summary: string;
+            throughMessageId: string;
+            tokensBefore?: number;
+            tokensAfter?: number;
+          };
+        };
+      }>(base, `/api/sessions/${sessionId}`);
+      assert.equal(stored.status, 200);
+      const compaction = stored.body.session.compaction;
+      assert.ok(compaction);
+      assert.match(compaction.summary, /greeted the assistant/i);
+      assert.ok(compaction.throughMessageId);
+      assert.ok(compaction.tokensBefore! > compaction.tokensAfter!);
+      assert.ok(
+        stored.body.session.messages.some(
+          (message) => message.role === "user" && message.id !== "context-summary",
+        ),
+        "the full history stays on disk",
+      );
+
+      const followUp = await chat(base, {
+        text: "plain follow-up",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(followUp.status, 200);
+      const lastRequest = mock.state.chatRequests.at(-1);
+      assert.ok(
+        (lastRequest?.messages ?? []).some(
+          (message) =>
+            typeof message.content === "string" &&
+            message.content.includes("Summary of the earlier conversation"),
+        ),
+        "later turns reuse the stored summary",
+      );
+    });
+
+    await t.test("each chat keeps an isolated, changeable workspace", async () => {
       const second = path.join(root, "workspace-two");
+      const third = path.join(root, "workspace-three");
       fs.mkdirSync(second);
+      fs.mkdirSync(third);
+
+      const defaultChat = await chat(base, {
+        text: "Create hello in the default workspace",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(defaultChat.status, 200);
+      const defaultMeta = eventsOf(defaultChat.events, "session")[0] as {
+        id: string;
+        workspace?: string;
+      };
+      assert.equal(defaultMeta.workspace, workspace);
+      assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "hello from mock\n");
+
+      const isolated = await chat(base, {
+        text: "Create hello in an isolated workspace",
+        providerId: "mock",
+        model: "mock-chat",
+        workspace: second,
+      });
+      assert.equal(isolated.status, 200);
+      const isolatedMeta = eventsOf(isolated.events, "session")[0] as {
+        id: string;
+        workspace?: string;
+      };
+      assert.equal(isolatedMeta.workspace, second);
+      assert.equal(fs.readFileSync(path.join(second, "hello.txt"), "utf8"), "hello from mock\n");
+
+      const patched = await api<{ session: { id: string; workspace?: string } }>(
+        base,
+        `/api/sessions/${isolatedMeta.id}`,
+        { method: "PATCH", body: { workspace: third } },
+      );
+      assert.equal(patched.status, 200);
+      assert.equal(patched.body.session.workspace, third);
+      const loaded = await api<{ session: { workspace?: string } }>(
+        base,
+        `/api/sessions/${isolatedMeta.id}`,
+      );
+      assert.equal(loaded.body.session.workspace, third);
+
+      const reset = await api<{ session: { workspace?: string } }>(
+        base,
+        `/api/sessions/${isolatedMeta.id}`,
+        { method: "PATCH", body: { workspace: null } },
+      );
+      assert.equal(reset.status, 200);
+      assert.equal(reset.body.session.workspace, workspace);
+
+      const missingPatch = await api<{ error: string }>(base, `/api/sessions/${isolatedMeta.id}`, {
+        method: "PATCH",
+        body: { workspace: path.join(root, "does-not-exist") },
+      });
+      assert.equal(missingPatch.status, 400);
+      assert.match(missingPatch.body.error, /Folder not found/);
+
+      const notFolderPatch = await api<{ error: string }>(base, `/api/sessions/${isolatedMeta.id}`, {
+        method: "PATCH",
+        body: { workspace: path.join(workspace, "hello.txt") },
+      });
+      assert.equal(notFolderPatch.status, 400);
+      assert.match(notFolderPatch.body.error, /Not a folder/);
+
+      const emptyPatch = await api<{ error: string }>(base, `/api/sessions/${isolatedMeta.id}`, {
+        method: "PATCH",
+        body: {},
+      });
+      assert.equal(emptyPatch.status, 400);
+      assert.match(emptyPatch.body.error, /title, workspace, model, or agent settings/);
+
+      const validated = await api<{ workspace: string }>(base, "/api/workspace/validate", {
+        method: "POST",
+        body: { path: path.relative(workspace, third) },
+      });
+      assert.equal(validated.status, 200);
+      assert.equal(validated.body.workspace, third);
+
       const relative = path.relative(workspace, second);
       assert.notEqual(relative, "");
+      assert.equal(fs.existsSync(path.join(workspace, "hello.txt")), true);
+      fs.rmSync(path.join(workspace, "hello.txt"));
 
+      // Changing the default while a response runs must not move that chat.
       const requestCount = mock.state.chatRequests.length;
       const pending = chat(base, {
         text: "block the workspace for a moment",
@@ -716,15 +1440,6 @@ test("server integration", async (t) => {
       }
       assert.equal(started, true, "the mock provider should receive the blocking chat");
 
-      const conflict = await api<{ error: string }>(base, "/api/workspace", {
-        method: "POST",
-        body: { path: second },
-      });
-      assert.equal(conflict.status, 409);
-      assert.match(conflict.body.error, /Stop the current response/);
-      const finished = await pending;
-      assert.equal(finished.status, 200);
-
       const changed = await api<{ ok: boolean; workspace: string; home: string }>(
         base,
         "/api/workspace",
@@ -735,21 +1450,40 @@ test("server integration", async (t) => {
       assert.equal(changed.body.workspace, second);
       assert.equal(changed.body.home, home);
 
-      let boot = await api<{ workspace: string }>(base, "/api/bootstrap");
+      const finished = await pending;
+      assert.equal(finished.status, 200);
+      const runningMeta = eventsOf(finished.events, "session")[0] as { workspace?: string };
+      assert.equal(runningMeta.workspace, workspace);
+      assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "hello from mock\n");
+
+      let boot = await api<{ workspace: string; shellTimeoutSeconds: number }>(base, "/api/bootstrap");
       assert.equal(boot.body.workspace, second);
+      assert.equal(boot.body.shellTimeoutSeconds, 900);
       const stored = JSON.parse(
         fs.readFileSync(path.join(home, "config.json"), "utf8"),
       ) as Record<string, unknown>;
       assert.equal(stored.workspace, second);
 
-      // Saving unrelated settings must not forget the workspace.
+      // Saving unrelated settings must not forget the workspace or shell timeout.
       const saved = await api<{ ok: boolean }>(base, "/api/settings", {
         method: "POST",
         body: { allowWrite: true },
       });
       assert.equal(saved.status, 200);
-      boot = await api<{ workspace: string }>(base, "/api/bootstrap");
+      boot = await api<{ workspace: string; shellTimeoutSeconds: number }>(base, "/api/bootstrap");
       assert.equal(boot.body.workspace, second);
+      assert.equal(boot.body.shellTimeoutSeconds, 900);
+
+      fs.rmSync(path.join(second, "hello.txt"), { force: true });
+      const nextDefault = await chat(base, {
+        text: "Create hello in the new default workspace",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(nextDefault.status, 200);
+      const nextMeta = eventsOf(nextDefault.events, "session")[0] as { workspace?: string };
+      assert.equal(nextMeta.workspace, second);
+      assert.equal(fs.readFileSync(path.join(second, "hello.txt"), "utf8"), "hello from mock\n");
 
       const missing = await api<{ error: string }>(base, "/api/workspace", {
         method: "POST",
@@ -771,14 +1505,6 @@ test("server integration", async (t) => {
       });
       assert.equal(empty.status, 400);
       assert.match(empty.body.error, /Enter a workspace folder/);
-
-      const result = await chat(base, {
-        text: "Create hello in the new workspace",
-        providerId: "mock",
-        model: "mock-chat",
-      });
-      assert.equal(result.status, 200);
-      assert.equal(fs.readFileSync(path.join(second, "hello.txt"), "utf8"), "hello from mock\n");
 
       const restored = await api<{ workspace: string }>(base, "/api/workspace", {
         method: "POST",
