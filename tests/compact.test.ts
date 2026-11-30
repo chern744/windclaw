@@ -130,6 +130,11 @@ test("overflow errors are recognized and their limits parsed", () => {
       1048576,
     ],
     ["the input length exceeds the context length", undefined],
+    [
+      "DeepSeek request failed (HTTP 413 Payload Too Large): Failed to buffer the request body: length limit exceeded",
+      undefined,
+    ],
+    ["413 Request Entity Too Large", undefined],
   ];
   for (const [message, limit] of cases) {
     assert.equal(isContextOverflowError(message), true, message);

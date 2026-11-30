@@ -122,6 +122,19 @@ async function startMockProvider(): Promise<MockProvider> {
           return;
         }
 
+        if (hasTools && /\bpayload\b/i.test(lastUserText) && !summaryPresent) {
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                message:
+                  "Failed to buffer the request body: length limit exceeded",
+              },
+            }),
+          );
+          return;
+        }
+
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
@@ -1329,6 +1342,43 @@ test("server integration", async (t) => {
             message.content.includes("Summary of the earlier conversation"),
         ),
         "later turns reuse the stored summary",
+      );
+    });
+
+    await t.test("a body-too-large rejection compacts the history and retries", async () => {
+      const first = await chat(base, {
+        text: `hello ${"padding ".repeat(600)}`,
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(first.status, 200);
+      const sessionId = (eventsOf(first.events, "session")[0] as { id: string }).id;
+
+      const requestsBefore = mock.state.chatRequests.length;
+      const result = await chat(base, {
+        text: "payload wall now",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(result.status, 200);
+      const compacted = eventsOf(result.events, "compacted");
+      assert.equal(compacted.length, 1);
+      assert.equal(eventsOf(result.events, "error").length, 0);
+      const done = eventsOf(result.events, "done")[0] as { error?: string } | undefined;
+      assert.equal(done?.error, undefined);
+
+      const newRequests = mock.state.chatRequests.slice(requestsBefore);
+      assert.ok(newRequests.length >= 3, "413, summary, then retry");
+      assert.ok(
+        newRequests.some((request) =>
+          (request.messages ?? []).some(
+            (message) =>
+              typeof message.content === "string" &&
+              message.content.includes("Summary of the earlier conversation"),
+          ),
+        ),
+        "the retried request should carry the summary",
       );
     });
 

@@ -238,6 +238,14 @@ const OVERFLOW_PATTERNS: RegExp[] = [
   /exceed(?:s|ed)? (?:the )?(?:maximum|available) (?:number of )?tokens/i,
   /exceeds? (?:the )?available context/i,
   /reduce (?:the )?(?:length|number of tokens|context)/i,
+  // A gateway may reject an oversized prompt by body size before any token
+  // accounting happens (DeepSeek: HTTP 413 "Failed to buffer the request
+  // body: length limit exceeded"). Compacting the history is the remedy.
+  /payload too large/i,
+  /request (?:body|entity) too large/i,
+  /failed to buffer (?:the )?request body/i,
+  /request body[^.]*length limit exceeded/i,
+  /http 413\b/i,
 ];
 
 /** Does this provider error mean the prompt no longer fits the window? */
