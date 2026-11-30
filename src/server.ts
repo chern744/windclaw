@@ -502,7 +502,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         typeof body.shellTimeoutSeconds === "number"
           ? body.shellTimeoutSeconds
           : config.shellTimeoutSeconds,
-      maxSteps: typeof body.maxSteps === "number" ? body.maxSteps : config.maxSteps,
       systemPromptExtra:
         typeof body.systemPromptExtra === "string"
           ? body.systemPromptExtra

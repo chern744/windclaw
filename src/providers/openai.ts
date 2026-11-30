@@ -63,7 +63,15 @@ async function toOpenAiMessages(
   includeReasoning: boolean,
 ): Promise<OpenAiMessage[]> {
   const output: OpenAiMessage[] = [{ role: "system", content: system }];
+  // Images returned by tools ride in a synthetic user message, but they must
+  // not split the run of `tool` replies that has to directly follow the
+  // assistant `tool_calls` message. Hold them until that run ends.
+  let deferredImages: OpenAiMessage[] = [];
   for (const message of messages) {
+    if (message.role !== "tool" && deferredImages.length > 0) {
+      output.push(...deferredImages);
+      deferredImages = [];
+    }
     if (message.role === "user") {
       const texts: string[] = [];
       const images: OpenAiImagePart[] = [];
@@ -141,7 +149,7 @@ async function toOpenAiMessages(
         }
       }
       if (imageParts.length > 0) {
-        output.push({
+        deferredImages.push({
           role: "user",
           content: [
             {
@@ -154,6 +162,7 @@ async function toOpenAiMessages(
       }
     }
   }
+  output.push(...deferredImages);
   return output;
 }
 

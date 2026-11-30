@@ -20,6 +20,8 @@ const state = {
   controller: null,
   stopRequested: false,
   live: null,
+  /** The conversation our own chat-stream turn belongs to (null = none). */
+  turnSessionId: null,
   /** Sessions with a turn running anywhere (QQ bot or another page). */
   runningSessions: new Set(),
   attachments: [],
@@ -567,7 +569,6 @@ function applyBootstrap(data) {
     browserHeadless: data.browserHeadless === true,
     qqbot: data.qqbot ?? null,
     shellTimeoutSeconds: typeof data.shellTimeoutSeconds === "number" ? data.shellTimeoutSeconds : 600,
-    maxSteps: typeof data.maxSteps === "number" ? data.maxSteps : 10,
     systemPromptExtra: data.systemPromptExtra,
     systemIdentity: data.systemIdentity,
   };
@@ -587,7 +588,6 @@ function applyConfigSummary(summary) {
     qqbot: summary.qqbot ?? null,
     shellTimeoutSeconds:
       typeof summary.shellTimeoutSeconds === "number" ? summary.shellTimeoutSeconds : 600,
-    maxSteps: typeof summary.maxSteps === "number" ? summary.maxSteps : 10,
     systemPromptExtra: summary.systemPromptExtra,
     systemIdentity: summary.systemIdentity,
   };
@@ -887,7 +887,6 @@ function showFatal(message) {
     allowWrite: false,
     allowShell: false,
     shellTimeoutSeconds: 600,
-    maxSteps: 10,
   };
   updateTopbar();
   dom.input.disabled = true;
@@ -1021,10 +1020,8 @@ function upsertSessionMeta(meta) {
 }
 
 async function openSession(id) {
-  if (state.busy) {
-    toast("Stop the current response before switching conversations.", "warn");
-    return;
-  }
+  // Switching mid-turn is allowed: the running turn detaches and keeps going
+  // in its own conversation, progress continuing on the session broadcast.
   const token = ++state.loadToken;
   let data;
   try {
@@ -1078,6 +1075,10 @@ async function openSession(id) {
   if (state.runningSessions.has(session.id)) {
     startLive();
     setBusy(true);
+  } else {
+    // Busy follows the viewed conversation; a detached turn elsewhere does
+    // not block this one.
+    setBusy(false);
   }
   dom.input.focus();
 }
@@ -1167,17 +1168,10 @@ async function revertToMessage(messageId) {
 
 function newChat() {
   state.loadToken += 1;
-  if (state.busy) {
-    try {
-      state.controller?.abort();
-    } catch {
-      // Ignore abort errors.
-    }
-    state.live = null;
-    state.controller = null;
-    state.stopRequested = false;
-    setBusy(false);
-  }
+  // A running turn keeps going in its own conversation; this view detaches
+  // from it and its progress continues on the session broadcast.
+  state.stopRequested = false;
+  setBusy(false);
   state.sessionId = null;
   state.session = null;
   state.sessionMeta = null;
@@ -1701,7 +1695,6 @@ function buildSettingsDraft() {
     allowBrowser: config?.allowBrowser !== false,
     browserHeadless: config?.browserHeadless === true,
     shellTimeoutSeconds: config?.shellTimeoutSeconds || 600,
-    maxSteps: config?.maxSteps || 10,
     systemPromptExtra: config?.systemPromptExtra || "",
     systemIdentity: config?.systemIdentity || "",
     qqbot: {
@@ -2676,7 +2669,6 @@ async function saveSettings() {
           3600,
           Math.max(10, Math.round(Number(draft.shellTimeoutSeconds) || 600)),
         ),
-        maxSteps: Math.min(40, Math.max(1, Math.round(Number(draft.maxSteps) || 10))),
         systemPromptExtra: draft.systemPromptExtra,
         systemIdentity: draft.systemIdentity,
         defaultProvider,
@@ -3187,6 +3179,7 @@ function createAssistantStep(placeholder) {
 
 function startLive() {
   state.live = {
+    sessionId: state.sessionId,
     placeholder: createAssistantStep(true),
     steps: new Map(),
     lastStep: null,
@@ -3783,6 +3776,19 @@ function finalizeLive() {
 }
 
 function handleDoneEvent(data) {
+  const detached = state.turnSessionId !== state.sessionId;
+  if (detached) {
+    // This stream belongs to a conversation we stopped viewing. The live
+    // rendering on screen belongs to another turn, so leave it untouched.
+    if (data.session) {
+      state.runningSessions.delete(data.session.id);
+      upsertSessionMeta(data.session);
+      toast(`Response finished in “${data.session.title || "the conversation"}”.`);
+    }
+    if (typeof data.error === "string") toast(data.error, "error", 7000);
+    updateComposerStatus();
+    return;
+  }
   if (!state.live) return;
   state.live.doneSeen = true;
   if (data.stopped === true) state.live.stopped = true;
@@ -3809,18 +3815,39 @@ function handleSseEvent(event, rawData) {
   }
   if (event === "session") {
     if (data && typeof data.id === "string") {
-      state.pendingAgentSettings = null;
-      state.sessionId = data.id;
-      state.sessionMeta = data;
-      if (state.session && state.session.id === data.id) {
-        state.session = { ...state.session, workspace: data.workspace };
+      if (state.sessionId === null) {
+        // First turn of a new conversation: adopt the server-created session.
+        state.pendingAgentSettings = null;
+        state.sessionId = data.id;
+        state.turnSessionId = data.id;
+        state.sessionMeta = data;
+        if (state.session && state.session.id === data.id) {
+          state.session = { ...state.session, workspace: data.workspace };
+        }
+        upsertSessionMeta(data);
+        renderWorkspace();
+        writeStorage(STORAGE_LAST_SESSION, data.id);
+      } else if (data.id === state.sessionId) {
+        state.sessionMeta = data;
+        if (state.session && state.session.id === data.id) {
+          state.session = { ...state.session, workspace: data.workspace };
+        }
+        upsertSessionMeta(data);
+        renderWorkspace();
+      } else {
+        // Detached: the turn belongs to a conversation we are not viewing.
+        upsertSessionMeta(data);
       }
-      upsertSessionMeta(data);
-      renderWorkspace();
-      writeStorage(STORAGE_LAST_SESSION, data.id);
     }
     return;
   }
+  if (event === "done") {
+    handleDoneEvent(data);
+    return;
+  }
+  // A detached turn (we switched conversations mid-run) keeps streaming, but
+  // it must not paint into the conversation we are now viewing.
+  if (state.turnSessionId !== state.sessionId) return;
   if (!state.live) return;
   if (event === "delta") {
     handleDelta(data.stepId, data.text);
@@ -3862,8 +3889,10 @@ function handleSseEvent(event, rawData) {
 function handleRemoteAgentEvent(data) {
   if (!data || typeof data.sessionId !== "string") return;
   if (data.sessionId !== state.sessionId) return;
-  if (state.controller) return; // our own chat stream already renders these
-  if (!state.live) {
+  // Our own chat stream renders these only when it belongs to the viewed
+  // conversation; a detached stream must not suppress them.
+  if (state.controller && state.turnSessionId === data.sessionId) return;
+  if (!state.live || state.live.sessionId !== state.sessionId) {
     startLive();
     setBusy(true);
   }
@@ -3879,9 +3908,9 @@ function handleRemoteTurn(data) {
   if (data.running === true) state.runningSessions.add(data.sessionId);
   else state.runningSessions.delete(data.sessionId);
   if (data.sessionId !== state.sessionId) return;
-  if (state.controller) return; // our own chat stream owns the busy state
+  if (state.controller && state.turnSessionId === data.sessionId) return;
   if (data.running === true) {
-    if (!state.live) startLive();
+    if (!state.live || state.live.sessionId !== state.sessionId) startLive();
     setBusy(true);
     maybeScroll(true);
     return;
@@ -3951,7 +3980,9 @@ function stopStream() {
   updateComposerStatus();
   const sessionId = state.sessionId;
   try {
-    state.controller?.abort();
+    // Only abort our own stream when it belongs to the viewed conversation;
+    // a detached turn is stopped server-side via the endpoint below.
+    if (state.turnSessionId === sessionId) state.controller?.abort();
   } catch {
     // Ignore.
   }
@@ -4014,6 +4045,7 @@ async function sendMessage() {
 
   const controller = new AbortController();
   state.controller = controller;
+  state.turnSessionId = state.sessionId;
   state.stopRequested = false;
   state.live = null;
   setBusy(true);
@@ -4051,23 +4083,29 @@ async function sendMessage() {
 
   try {
     for await (const message of readSseBody(response)) {
-      if (!state.live) break;
       handleSseEvent(message.event, message.data);
     }
   } catch (error) {
-    if (state.live) {
+    const message = error?.message ?? String(error);
+    if (state.turnSessionId !== state.sessionId) {
+      // Detached: report it without painting into the conversation on screen.
+      if (!isAbortError(error)) toast(message, "error", 7000);
+    } else if (state.live) {
       if (state.stopRequested || isAbortError(error)) state.live.stopped = true;
-      else noteError(error?.message ?? String(error), { toastIt: true });
+      else noteError(message, { toastIt: true });
     }
   } finally {
-    if (state.live) {
+    // A detached turn keeps running in its own conversation; finalizing the
+    // view here would tear down whatever conversation is now on screen.
+    if (state.live && state.turnSessionId === state.sessionId) {
       if (state.stopRequested) state.live.stopped = true;
       finalizeLive();
     }
     state.controller = null;
     state.stopRequested = false;
-    if (state.sessionId) state.runningSessions.delete(state.sessionId);
-    setBusy(false);
+    if (state.turnSessionId) state.runningSessions.delete(state.turnSessionId);
+    // Busy follows the viewed conversation: it may still hold a remote turn.
+    setBusy(state.runningSessions.has(state.sessionId || "\u0000"));
     updateComposerStatus();
     maybeScroll(true);
     dom.input.focus();

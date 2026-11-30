@@ -66,7 +66,6 @@ test("normalizeConfig repairs providers and clamps settings", () => {
     allowBrowser: false,
     browserHeadless: true,
     shellTimeoutSeconds: 99_999,
-    maxSteps: 500,
     systemPromptExtra: "  Be terse.  ",
     workspace: "  relative/project  ",
   });
@@ -103,7 +102,6 @@ test("normalizeConfig repairs providers and clamps settings", () => {
   assert.equal(config.allowBrowser, false);
   assert.equal(config.browserHeadless, true);
   assert.equal(config.shellTimeoutSeconds, 3600);
-  assert.equal(config.maxSteps, 40);
   assert.equal(config.systemPromptExtra, "Be terse.");
   assert.equal(config.workspace, path.resolve("relative/project"));
 });
@@ -118,7 +116,6 @@ test("normalizeConfig falls back to safe defaults", () => {
     allowBrowser: true,
     browserHeadless: false,
     shellTimeoutSeconds: 600,
-    maxSteps: 10,
   });
 });
 
@@ -136,7 +133,6 @@ test("summarizeConfig masks keys and never returns raw secrets", () => {
     ],
     search: { backend: "tavily", apiKey: "tvly-secret-1234", maxResults: 4 },
     shellTimeoutSeconds: 300,
-    maxSteps: 3,
   });
   const summary = summarizeConfig(config);
   const serialized = JSON.stringify(summary);
@@ -148,7 +144,6 @@ test("summarizeConfig masks keys and never returns raw secrets", () => {
   assert.equal(summary.search.hasKey, true);
   assert.equal(summary.search.keyHint, "…1234");
   assert.equal(summary.shellTimeoutSeconds, 300);
-  assert.equal(summary.maxSteps, 3);
 });
 
 test("environment keys are detected per provider and by kind", () => {

@@ -373,7 +373,6 @@ test("server integration", async (t) => {
           allowBrowser: boolean;
           browserHeadless: boolean;
           shellTimeoutSeconds: number;
-          maxSteps: number;
           defaultProvider?: string;
           defaultModel?: string;
         };
@@ -398,7 +397,6 @@ test("server integration", async (t) => {
           allowBrowser: false,
           browserHeadless: true,
           shellTimeoutSeconds: 900,
-          maxSteps: 6,
           systemPromptExtra: "Be brief.",
           defaultProvider: "mock",
           defaultModel: "mock-chat",
@@ -415,7 +413,6 @@ test("server integration", async (t) => {
       assert.equal(result.body.config.search.hasKey, true);
       assert.equal(result.body.config.search.keyHint, "…9876");
       assert.equal(JSON.stringify(result.body).includes("tvly-test-9876"), false);
-      assert.equal(result.body.config.maxSteps, 6);
       assert.equal(result.body.config.allowShell, true);
       assert.equal(result.body.config.allowBrowser, false);
       assert.equal(result.body.config.browserHeadless, true);
@@ -1196,7 +1193,6 @@ test("server integration", async (t) => {
             ],
             search: { backend: "tavily", apiKey: null, maxResults: 4 },
             allowWrite: true,
-            maxSteps: 6,
             defaultProvider: "mock",
             defaultModel: "mock-chat",
           },

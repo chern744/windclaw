@@ -48,7 +48,6 @@ export interface AppConfig {
   allowBrowser: boolean;
   browserHeadless: boolean;
   shellTimeoutSeconds: number;
-  maxSteps: number;
   systemPromptExtra?: string;
   /** Replaces the default "You are Windclaw…" identity line when set. */
   systemIdentity?: string;

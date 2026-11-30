@@ -64,7 +64,6 @@ export interface ConfigSummary {
   allowBrowser: boolean;
   browserHeadless: boolean;
   shellTimeoutSeconds: number;
-  maxSteps: number;
   systemPromptExtra?: string;
   systemIdentity?: string;
   qqbot?: {
@@ -274,7 +273,6 @@ export function defaultConfig(): AppConfig {
     allowBrowser: true,
     browserHeadless: false,
     shellTimeoutSeconds: 600,
-    maxSteps: 10,
   };
 }
 
@@ -400,10 +398,6 @@ export function normalizeConfig(raw: unknown): AppConfig {
       typeof record.shellTimeoutSeconds === "number" && Number.isFinite(record.shellTimeoutSeconds)
         ? Math.round(clamp(record.shellTimeoutSeconds, 10, 3600))
         : 600,
-    maxSteps:
-      typeof record.maxSteps === "number" && Number.isFinite(record.maxSteps)
-        ? Math.round(clamp(record.maxSteps, 1, 40))
-        : 10,
   };
   const defaultProvider = asString(record.defaultProvider).trim();
   const defaultModel = asString(record.defaultModel).trim();
@@ -545,7 +539,6 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
     allowBrowser: config.allowBrowser !== false,
     browserHeadless: config.browserHeadless === true,
     shellTimeoutSeconds: config.shellTimeoutSeconds ?? 600,
-    maxSteps: config.maxSteps,
   };
   if (config.defaultProvider) summary.defaultProvider = config.defaultProvider;
   if (config.defaultModel) summary.defaultModel = config.defaultModel;

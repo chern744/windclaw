@@ -250,6 +250,83 @@ test("OpenAI adapter keeps DeepSeek reasoning across a tool follow-up", async ()
   }
 });
 
+test("OpenAI adapter keeps tool replies contiguous when a tool returns images", async () => {
+  const server = await startSseServer([
+    { choices: [{ index: 0, delta: { content: "ok" } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    "[DONE]",
+  ]);
+  const provider = {
+    id: "deepseek",
+    name: "DeepSeek Mock",
+    kind: "openai" as const,
+    baseUrl: `${server.url}/v1`,
+    apiKey: "sk-test",
+  };
+  const assistant: ChatMessage = {
+    id: "assistant-1",
+    role: "assistant",
+    parts: [
+      { type: "tool_call", id: "call_a", name: "screenshot", args: {} },
+      { type: "tool_call", id: "call_b", name: "read", args: {} },
+    ],
+    createdAt: Date.now(),
+  };
+  const withImage: ChatMessage = {
+    id: "tool-1",
+    role: "tool",
+    parts: [
+      {
+        type: "tool_result",
+        id: "call_a",
+        name: "screenshot",
+        content: "saved shot.png",
+        images: [{ mediaId: "shot", mime: "image/png" }],
+      },
+    ],
+    createdAt: Date.now(),
+  };
+  const plainResult: ChatMessage = {
+    id: "tool-2",
+    role: "tool",
+    parts: [{ type: "tool_result", id: "call_b", name: "read", content: "file body" }],
+    createdAt: Date.now(),
+  };
+  try {
+    await collect(
+      openAiAdapter(
+        baseRequest({
+          provider,
+          model: "deepseek-flash",
+          messages: [userMessage("Go"), assistant, withImage, plainResult],
+        }),
+      ),
+    );
+    const body = server.captured[0]?.body as {
+      messages?: Array<Record<string, unknown>>;
+    };
+    const messages = body.messages ?? [];
+    // DeepSeek rejects any non-tool message between the assistant tool_calls
+    // and the whole block of matching tool replies.
+    assert.deepEqual(
+      messages.map((message) => message.role),
+      ["system", "user", "assistant", "tool", "tool", "user"],
+    );
+    assert.ok(Array.isArray(messages[2]?.tool_calls));
+    assert.deepEqual(
+      messages.slice(3, 5).map((message) => message.tool_call_id),
+      ["call_a", "call_b"],
+    );
+    const imageMessage = messages[5]!;
+    const content = imageMessage.content as Array<Record<string, unknown>>;
+    assert.ok(Array.isArray(content));
+    assert.ok(content.some((part) => part.type === "image_url"));
+    assert.ok(content.some((part) => typeof part.text === "string" && part.text.includes("screenshot")));
+  } finally {
+    await server.close();
+  }
+});
+
 test("Anthropic adapter streams text, native search, usage, and tool calls", async () => {
   const server = await startSseServer([
     {

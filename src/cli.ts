@@ -220,7 +220,6 @@ function describeKey(provider: ProviderConfig): string {
     allowBrowser: true,
     browserHeadless: false,
     shellTimeoutSeconds: 600,
-    maxSteps: 1,
   }).providers[0];
   if (!summary?.hasKey) return "no key";
   if (summary.keySource === "env") return "key from environment";
