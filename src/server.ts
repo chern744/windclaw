@@ -854,6 +854,20 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         case "notice":
           send("notice", { message: event.message });
           break;
+        case "compaction":
+          send(
+            "compaction",
+            event.phase === "start"
+              ? {
+                  phase: event.phase,
+                  tokensBefore: event.tokensBefore,
+                  messageCount: event.messageCount,
+                }
+              : event.phase === "delta"
+                ? { phase: event.phase, text: event.text }
+                : { phase: event.phase, status: event.status },
+          );
+          break;
         case "compacted":
           send("compacted", {
             summary: event.summary,
@@ -1021,6 +1035,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       // events with the same meta shape the chat stream sends.
       openSse(res);
       sessionWatchers.add(res);
+      // A page that connects mid-turn (a refresh) missed the `turn` frame
+      // that announced it. Replay the running state so its live progress
+      // paints immediately instead of waiting for the next turn.
+      for (const sessionId of activeSessionIds) {
+        try {
+          res.write(`event: turn\ndata: ${JSON.stringify({ sessionId, running: true })}\n\n`);
+        } catch {
+          // The close handler cleans up.
+        }
+      }
       const ping = setInterval(() => {
         try {
           res.write(": ping\n\n");

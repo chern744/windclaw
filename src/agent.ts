@@ -7,6 +7,7 @@ import {
   contextWindowFor,
   isContextOverflowError,
   type CompactOutcome,
+  type CompactionStreamEvent,
 } from "./compact.ts";
 import { adapterFor, nativeSearchEnabled, visionEnabled } from "./providers/index.ts";
 import {
@@ -35,6 +36,14 @@ export type AgentEvent =
   | { type: "search"; stepId: string; query: string; results?: SearchResult[] }
   | { type: "usage"; stepId: string; usage: Usage }
   | { type: "notice"; message: string }
+  | {
+      type: "compaction";
+      phase: "start";
+      tokensBefore: number;
+      messageCount: number;
+    }
+  | { type: "compaction"; phase: "delta"; text: string }
+  | { type: "compaction"; phase: "end"; status: "compacted" | "skipped" | "failed" }
   | {
       type: "compacted";
       summary: string;
@@ -107,8 +116,37 @@ function messageHasContent(message: ChatMessage): boolean {
   });
 }
 
+/** Local wall-clock time of the machine running the agent (the user's timezone). */
+function localTimestamp(date = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const offset = -date.getTimezoneOffset();
+  const sign = offset >= 0 ? "+" : "-";
+  const abs = Math.abs(offset);
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    ` ${pad(date.getHours())}:${pad(date.getMinutes())}` +
+    ` (UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)})`
+  );
+}
+
+/**
+ * Tag the newest user request with the local time for the provider payload
+ * only. Keeping it out of the system prompt and the stored messages keeps the
+ * prompt prefix stable for caching.
+ */
+function stampLatestUserMessage(history: ChatMessage[]): void {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const message = history[index]!;
+    if (message.role !== "user") continue;
+    history[index] = {
+      ...message,
+      parts: [...message.parts, { type: "text", text: `[Current time: ${localTimestamp()}]` }],
+    };
+    return;
+  }
+}
+
 function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], nativeSearch: boolean): string {
-  const date = new Date().toISOString().slice(0, 10);
   const writeAllowed = options.config.allowWrite && !options.readOnly;
   // The first line is the agent's identity; a custom one replaces the default.
   const identity =
@@ -119,7 +157,6 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
     "",
     `Workspace root: ${options.workspace}`,
     `Platform: ${os.platform()} (${os.arch()})`,
-    `Date: ${date}`,
     "",
     "You can use tools to inspect the workspace, edit files, and search the web.",
     "",
@@ -269,18 +306,49 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     });
   };
 
-  const compact = async (force: boolean): Promise<CompactOutcome | null> =>
-    compactSession({
-      session,
-      provider,
-      model,
-      system,
-      tools: specs,
-      signal,
-      sessions: options.sessions,
-      ...(force ? { force: true } : {}),
-      ...(windowHint ? { window: windowHint } : {}),
-    });
+  const compact = async (force: boolean): Promise<CompactOutcome | null> => {
+    // Only notify the UI once a summary is actually being written; the
+    // threshold checks inside compactSession run on every step.
+    let started = false;
+    const stream = (event: CompactionStreamEvent): void => {
+      if (event.type === "start") {
+        started = true;
+        emit({
+          type: "compaction",
+          phase: "start",
+          tokensBefore: event.tokensBefore,
+          messageCount: event.messageCount,
+        });
+        return;
+      }
+      emit({ type: "compaction", phase: "delta", text: event.text });
+    };
+    try {
+      const outcome = await compactSession({
+        session,
+        provider,
+        model,
+        system,
+        tools: specs,
+        signal,
+        sessions: options.sessions,
+        onEvent: stream,
+        ...(force ? { force: true } : {}),
+        ...(windowHint ? { window: windowHint } : {}),
+      });
+      if (started) {
+        emit({
+          type: "compaction",
+          phase: "end",
+          status: outcome ? "compacted" : "skipped",
+        });
+      }
+      return outcome;
+    } catch (error) {
+      if (started) emit({ type: "compaction", phase: "end", status: "failed" });
+      throw error;
+    }
+  };
 
   for (let step = 0; ; step += 1) {
     if (signal.aborted) {
@@ -302,6 +370,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
 
     const stepId = randomId(8);
     const history = buildHistory(session);
+    stampLatestUserMessage(history);
     let streamedText = "";
     let streamedReasoning = "";
     const streamedSearches: SearchPart[] = [];

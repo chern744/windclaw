@@ -24,6 +24,13 @@ const state = {
   turnSessionId: null,
   /** Sessions with a turn running anywhere (QQ bot or another page). */
   runningSessions: new Set(),
+  /**
+   * Running sessions whose progress comes only from the broadcast channel:
+   * another page, the QQ bot, or our own turn after a refresh. Turns started
+   * by this page's chat stream are not listed, so their echoed progress is
+   * not painted twice.
+   */
+  foreignTurns: new Set(),
   attachments: [],
   autoScroll: true,
   settings: null,
@@ -3079,6 +3086,109 @@ function buildCompactionDivider(summary) {
   return details;
 }
 
+function buildCompactionLive() {
+  const card = el("div", "compaction-live streaming");
+  const head = el("div", "compaction-live-head");
+  const icon = el("span", "reasoning-icon");
+  icon.innerHTML = ICONS.spark;
+  const label = el("span", "compaction-live-label");
+  label.textContent = "Compacting context…";
+  const hint = el("span", "compaction-live-hint");
+  head.append(icon, label, hint);
+  const body = el("div", "compaction-live-body md");
+  card.append(head, body);
+  return { card, label, hint, body, text: "", raf: 0 };
+}
+
+// Compaction runs before the next assistant step, so put its card where that
+// step will land: above the placeholder while the turn has not streamed yet,
+// otherwise at the end of the conversation.
+function insertCompactionNode(node) {
+  const placeholder = state.live?.placeholder?.msg ?? null;
+  const anchor = placeholder && placeholder.parentNode === dom.messages ? placeholder : null;
+  dom.messages.insertBefore(node, anchor);
+}
+
+function compactionHint(data) {
+  const parts = [];
+  if (typeof data.messageCount === "number" && data.messageCount > 0) {
+    parts.push(`${data.messageCount} message${data.messageCount === 1 ? "" : "s"}`);
+  }
+  if (typeof data.tokensBefore === "number" && data.tokensBefore > 0) {
+    parts.push(`~${compactTokenCount(data.tokensBefore)} tokens`);
+  }
+  return parts.join(" · ");
+}
+
+function renderCompactionText(view, streaming) {
+  if (!view) return;
+  view.body.innerHTML =
+    renderMarkdown(view.text) + (streaming ? '<span class="inline-cursor"></span>' : "");
+}
+
+function handleCompactionEvent(data) {
+  const live = state.live;
+  if (!live) return;
+  if (data.phase === "start") {
+    if (!live.compaction) {
+      live.compaction = buildCompactionLive();
+      insertCompactionNode(live.compaction.card);
+    }
+    const view = live.compaction;
+    view.text = "";
+    view.card.classList.add("streaming");
+    view.label.textContent = "Compacting context…";
+    view.hint.textContent = compactionHint(data);
+    view.body.innerHTML = "";
+    live.hadContent = true;
+    updateChatView();
+    maybeScroll();
+    return;
+  }
+  if (data.phase === "delta") {
+    if (typeof data.text !== "string" || !data.text) return;
+    if (!live.compaction) {
+      // Attached mid-compaction (refresh or another tab): pick up from here.
+      live.compaction = buildCompactionLive();
+      insertCompactionNode(live.compaction.card);
+      live.hadContent = true;
+      updateChatView();
+    }
+    const view = live.compaction;
+    view.text += data.text;
+    // Summary tokens arrive as fast as any other stream; batch the markdown
+    // render to one paint per frame so the page stays responsive.
+    if (!view.raf) {
+      view.raf = window.requestAnimationFrame(() => {
+        view.raf = 0;
+        renderCompactionText(view, view.card.classList.contains("streaming"));
+        maybeScroll();
+      });
+    }
+    return;
+  }
+  if (data.phase === "end") {
+    const view = live.compaction;
+    if (!view) return;
+    if (view.raf) {
+      window.cancelAnimationFrame(view.raf);
+      view.raf = 0;
+    }
+    view.card.classList.remove("streaming");
+    if (data.status === "skipped") {
+      // Nothing was stored, so show no trace of the attempt.
+      view.card.remove();
+      live.compaction = null;
+      updateChatView();
+      return;
+    }
+    view.label.textContent =
+      data.status === "failed" ? "Context compaction failed" : "Context compacted";
+    renderCompactionText(view, false);
+    maybeScroll();
+  }
+}
+
 function renderSessionMessages(session) {
   dom.messages.innerHTML = "";
   const toolResults = new Map();
@@ -3172,6 +3282,7 @@ function createAssistantStep(placeholder) {
     metaEl: null,
     searches: new Set(),
     raf: 0,
+    reasoningRaf: 0,
     hadContent: false,
     error: null,
   };
@@ -3187,6 +3298,7 @@ function startLive() {
     argCards: new Map(),
     usageByStep: new Map(),
     errorTexts: new Set(),
+    compaction: null,
     doneSeen: false,
     stopped: false,
     hadContent: false,
@@ -3262,11 +3374,20 @@ function handleReasoningEvent(stepId, text) {
     step.content.prepend(step.reasoning.card);
   }
   step.reasoningText += text;
-  setReasoningText(step.reasoning, step.reasoningText);
-  setReasoningStreaming(step.reasoning, true);
   step.hadContent = true;
   state.live.hadContent = true;
-  maybeScroll();
+  // Thought streams arrive token by token. Writing the whole reasoning text
+  // and reading the scroll position on every chunk forces a layout per token
+  // and stalls the page; batch to one paint per frame like the answer text.
+  if (!step.reasoningRaf) {
+    step.reasoningRaf = window.requestAnimationFrame(() => {
+      step.reasoningRaf = 0;
+      if (!step.reasoning) return;
+      setReasoningText(step.reasoning, step.reasoningText);
+      setReasoningStreaming(step.reasoning, true);
+      maybeScroll();
+    });
+  }
 }
 
 function handleSearchEvent(stepId, query, results) {
@@ -3289,6 +3410,11 @@ function handleAssistantEvent(message) {
   const step = ensureStep(message.id || `assistant-${Date.now()}`);
   if (!step) return;
   const parts = Array.isArray(message.parts) ? message.parts : [];
+  if (step.reasoningRaf) {
+    window.cancelAnimationFrame(step.reasoningRaf);
+    step.reasoningRaf = 0;
+    if (step.reasoning) setReasoningText(step.reasoning, step.reasoningText);
+  }
   const reasoningParts = parts.filter(
     (part) =>
       part &&
@@ -3613,6 +3739,11 @@ function renderElevationCard(data) {
   maybeScroll();
 }
 
+// Terminal output arrives in many small chunks; buffering per element and
+// appending once per frame keeps chatty commands from stalling the page.
+const pendingToolOutput = new WeakMap();
+const toolOutputRafs = new WeakMap();
+
 function handleToolOutputEvent(data) {
   if (!state.live) return;
   const entry = state.live.toolCards.get(data.callId);
@@ -3637,8 +3768,20 @@ function handleToolOutputEvent(data) {
     const summary = qs(".tool-summary", card);
     if (summary) summary.textContent = "Streaming…";
   }
-  pre.textContent += String(data.chunk ?? "").replace(/\r\n?/g, "\n");
-  maybeScroll();
+  const chunk = String(data.chunk ?? "").replace(/\r\n?/g, "\n");
+  if (!chunk) return;
+  pendingToolOutput.set(pre, (pendingToolOutput.get(pre) ?? "") + chunk);
+  if (!toolOutputRafs.has(pre)) {
+    const raf = window.requestAnimationFrame(() => {
+      toolOutputRafs.delete(pre);
+      const pending = pendingToolOutput.get(pre);
+      pendingToolOutput.delete(pre);
+      if (!pending || !pre.isConnected) return;
+      pre.textContent += pending;
+      maybeScroll();
+    });
+    toolOutputRafs.set(pre, raf);
+  }
 }
 
 function handleToolEndEvent(data) {
@@ -3652,6 +3795,14 @@ function handleToolEndEvent(data) {
     images: Array.isArray(data.images) ? data.images : [],
   };
   if (entry) {
+    // The final card replaces the streamed body; drop any buffered output.
+    const pre = qs("pre.tool-stream", entry.card);
+    if (pre) {
+      const raf = toolOutputRafs.get(pre);
+      if (raf) window.cancelAnimationFrame(raf);
+      toolOutputRafs.delete(pre);
+      pendingToolOutput.delete(pre);
+    }
     updateToolCard(entry.card, result);
     state.live.toolCards.delete(data.callId);
   } else {
@@ -3708,7 +3859,14 @@ function finalizeStep(step, live) {
     step.thinking.remove();
     step.thinking = null;
   }
-  if (step.reasoning) setReasoningStreaming(step.reasoning, false);
+  if (step.reasoningRaf) {
+    window.cancelAnimationFrame(step.reasoningRaf);
+    step.reasoningRaf = 0;
+  }
+  if (step.reasoning) {
+    setReasoningText(step.reasoning, step.reasoningText);
+    setReasoningStreaming(step.reasoning, false);
+  }
   const hasText =
     Boolean(step.text) ||
     Boolean(step.reasoningText) ||
@@ -3747,6 +3905,19 @@ function finalizeLive() {
     entry.step.hadContent = true;
   }
   live.toolCards.clear();
+
+  if (live.compaction) {
+    const view = live.compaction;
+    if (view.raf) window.cancelAnimationFrame(view.raf);
+    view.card.classList.remove("streaming");
+    if (!view.text.trim()) {
+      view.card.remove();
+    } else {
+      view.label.textContent = "Context compaction";
+      renderCompactionText(view, false);
+    }
+    live.compaction = null;
+  }
 
   if (live.placeholder) {
     if (live.placeholder.thinking) live.placeholder.thinking.remove();
@@ -3806,7 +3977,7 @@ function handleDoneEvent(data) {
   updateComposerStatus();
 }
 
-function handleSseEvent(event, rawData) {
+function handleSseEvent(event, rawData, remote = false) {
   let data;
   try {
     data = JSON.parse(rawData);
@@ -3820,6 +3991,9 @@ function handleSseEvent(event, rawData) {
         state.pendingAgentSettings = null;
         state.sessionId = data.id;
         state.turnSessionId = data.id;
+        // The live view was created before the id existed; now that it is
+        // known, the watcher path can recognize the live as this session.
+        if (state.live && state.live.sessionId === null) state.live.sessionId = data.id;
         state.sessionMeta = data;
         if (state.session && state.session.id === data.id) {
           state.session = { ...state.session, workspace: data.workspace };
@@ -3845,9 +4019,11 @@ function handleSseEvent(event, rawData) {
     handleDoneEvent(data);
     return;
   }
-  // A detached turn (we switched conversations mid-run) keeps streaming, but
-  // it must not paint into the conversation we are now viewing.
-  if (state.turnSessionId !== state.sessionId) return;
+  // A detached turn of our own (we switched conversations mid-run) keeps
+  // streaming, but it must not paint into the conversation we are now viewing.
+  // Watcher replays are already filtered by session id, so this guard must not
+  // swallow them: after a refresh there is no own turn to compare against.
+  if (!remote && state.turnSessionId !== state.sessionId) return;
   if (!state.live) return;
   if (event === "delta") {
     handleDelta(data.stepId, data.text);
@@ -3859,9 +4035,20 @@ function handleSseEvent(event, rawData) {
     handleUsageEvent(data.stepId, data.usage);
   } else if (event === "notice") {
     if (typeof data.message === "string") toast(data.message, "warn", 6200);
+  } else if (event === "compaction") {
+    handleCompactionEvent(data);
   } else if (event === "compacted") {
     if (typeof data.summary === "string") {
-      dom.messages.append(buildCompactionDivider(data.summary));
+      const divider = buildCompactionDivider(data.summary);
+      const view = state.live?.compaction ?? null;
+      if (view) {
+        if (view.raf) window.cancelAnimationFrame(view.raf);
+        if (view.card.isConnected) view.card.replaceWith(divider);
+        else dom.messages.append(divider);
+        state.live.compaction = null;
+      } else {
+        insertCompactionNode(divider);
+      }
       updateChatView();
       maybeScroll(true);
       toast("Compacted earlier messages to fit the model's context window.", "warn", 5200);
@@ -3889,26 +4076,43 @@ function handleSseEvent(event, rawData) {
 function handleRemoteAgentEvent(data) {
   if (!data || typeof data.sessionId !== "string") return;
   if (data.sessionId !== state.sessionId) return;
-  // Our own chat stream renders these only when it belongs to the viewed
-  // conversation; a detached stream must not suppress them.
-  if (state.controller && state.turnSessionId === data.sessionId) return;
+  // The chat stream renders its own turn; the broadcast echo of the same turn
+  // must never paint a second copy. It can arrive after the stream ended (the
+  // controller is gone by then), so compare the turn's session, not the
+  // controller: a new turn in this session is announced by a `turn` frame
+  // first, which marks it as foreign below.
+  if (state.turnSessionId === data.sessionId && !state.foreignTurns.has(data.sessionId)) {
+    return;
+  }
   if (!state.live || state.live.sessionId !== state.sessionId) {
     startLive();
     setBusy(true);
   }
   const event = data.event;
   if (event && typeof event.type === "string") {
-    handleSseEvent(event.type, JSON.stringify(event));
+    handleSseEvent(event.type, JSON.stringify(event), true);
   }
 }
 
 /** A turn started or finished outside this page (QQ bot or another tab). */
 function handleRemoteTurn(data) {
   if (!data || typeof data.sessionId !== "string") return;
-  if (data.running === true) state.runningSessions.add(data.sessionId);
-  else state.runningSessions.delete(data.sessionId);
+  // A brand-new chat has no session id yet while its first request is in
+  // flight; `turnSessionId` is null then, but the turn is still ours.
+  const own =
+    Boolean(state.controller) &&
+    (state.turnSessionId === null || state.turnSessionId === data.sessionId);
+  if (data.running === true) {
+    state.runningSessions.add(data.sessionId);
+    if (!own) state.foreignTurns.add(data.sessionId);
+  } else {
+    state.runningSessions.delete(data.sessionId);
+    state.foreignTurns.delete(data.sessionId);
+    // The chat stream's own finally owns that turn's live view.
+    if (own) return;
+  }
   if (data.sessionId !== state.sessionId) return;
-  if (state.controller && state.turnSessionId === data.sessionId) return;
+  if (own) return;
   if (data.running === true) {
     if (!state.live || state.live.sessionId !== state.sessionId) startLive();
     setBusy(true);

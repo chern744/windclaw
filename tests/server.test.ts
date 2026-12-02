@@ -1289,6 +1289,25 @@ test("server integration", async (t) => {
       const done = eventsOf(result.events, "done")[0] as { error?: string } | undefined;
       assert.equal(done?.error, undefined);
 
+      // The summary streams while it is written, before the divider event.
+      const compactionEvents = eventsOf(result.events, "compaction");
+      assert.ok(compactionEvents.length >= 3, "compaction progress should stream");
+      assert.equal(compactionEvents[0]?.phase, "start");
+      assert.ok(Number(compactionEvents[0]?.messageCount) > 0);
+      assert.ok(Number(compactionEvents[0]?.tokensBefore) > 0);
+      const deltas = compactionEvents.filter((event) => event.phase === "delta");
+      assert.ok(deltas.length > 0, "the summary should arrive as deltas");
+      assert.match(
+        deltas.map((event) => String(event.text ?? "")).join(""),
+        /greeted the assistant/i,
+      );
+      const end = compactionEvents.at(-1);
+      assert.equal(end?.phase, "end");
+      assert.equal(end?.status, "compacted");
+      const compactionIndex = result.events.findIndex((event) => event.event === "compaction");
+      const dividerIndex = result.events.findIndex((event) => event.event === "compacted");
+      assert.ok(compactionIndex < dividerIndex, "the stream finishes before the divider");
+
       const newRequests = mock.state.chatRequests.slice(requestsBefore);
       assert.ok(newRequests.length >= 3, "overflow, summary, then retry");
       assert.ok(

@@ -350,11 +350,18 @@ const SUMMARY_INSTRUCTIONS = [
   "Keep exact names, paths, numbers, and error text. Do not add advice or commentary. Use terse bullets and short sections. Aim for under 600 words.",
 ].join("\n");
 
+/** Progress while the compacted summary is being written. */
+export type CompactionStreamEvent =
+  /** A summary attempt starts; `start` restarts the text after a retry. */
+  | { type: "start"; tokensBefore: number; messageCount: number }
+  | { type: "delta"; text: string };
+
 async function summarize(
   prompt: string,
   provider: ProviderConfig,
   model: string,
   signal: AbortSignal,
+  onEvent?: (event: CompactionStreamEvent) => void,
 ): Promise<string> {
   const message: ChatMessage = {
     id: "compaction-request",
@@ -378,6 +385,7 @@ async function summarize(
   for await (const event of adapterFor(provider)(request)) {
     if (event.type !== "text") continue;
     text += event.text;
+    onEvent?.({ type: "delta", text: event.text });
     if (text.length >= MAX_SUMMARY_CHARS + 2_000) break;
   }
   return text.trim();
@@ -395,6 +403,8 @@ export interface CompactOptions {
   force?: boolean;
   /** Context window in tokens, when it was inferred from an error. */
   window?: number;
+  /** Stream the summary as the provider writes it. */
+  onEvent?: (event: CompactionStreamEvent) => void;
 }
 
 export interface CompactOutcome {
@@ -481,8 +491,21 @@ export async function compactSession(
       );
     }
     promptParts.push("", "New transcript to merge into the summary:", transcript);
+    // A retry starts from scratch, so `start` also tells a live view to
+    // discard the partial text from the failed attempt.
+    options.onEvent?.({
+      type: "start",
+      tokensBefore,
+      messageCount: plan.older.length,
+    });
     try {
-      summary = await summarize(promptParts.join("\n"), provider, model, signal);
+      summary = await summarize(
+        promptParts.join("\n"),
+        provider,
+        model,
+        signal,
+        options.onEvent,
+      );
       break;
     } catch (error) {
       const overflow = isContextOverflowError(errorMessage(error));
