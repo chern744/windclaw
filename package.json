@@ -17,7 +17,7 @@
     "start": "node src/cli.ts",
     "dev": "node --watch src/cli.ts serve --no-open",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/compact.test.ts tests/completions.test.ts tests/config.test.ts tests/providers.test.ts tests/server.test.ts tests/tools.test.ts tests/browser.test.ts tests/qqbot.test.ts"
+    "test": "node --test tests/compact.test.ts tests/completions.test.ts tests/config.test.ts tests/models.test.ts tests/providers.test.ts tests/server.test.ts tests/tools.test.ts tests/browser.test.ts tests/qqbot.test.ts"
   },
   "engines": {
     "node": ">=22.18.0"

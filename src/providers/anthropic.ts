@@ -39,9 +39,20 @@ interface AnthropicMessage {
   content: AnthropicBlock[];
 }
 
-function anthropicEndpoint(baseUrl: string): string {
-  const base = baseUrl.replace(/\/+$/, "");
+// DeepSeek serves the Anthropic Messages protocol under /anthropic, but the
+// URL its docs and dashboard show is the OpenAI-style root
+// (https://api.deepseek.com). Map either form onto the Anthropic path so a
+// DeepSeek provider still works after its API style is switched to Anthropic.
+const DEEPSEEK_ORIGIN = /^https?:\/\/api\.deepseek\.com(?::\d+)?(?=\/|$)/i;
+
+export function anthropicEndpoint(baseUrl: string): string {
+  let base = baseUrl.replace(/\/+$/, "");
   if (base.endsWith("/messages")) return base;
+  const origin = DEEPSEEK_ORIGIN.exec(base)?.[0];
+  if (origin && !/\/anthropic(?:\/|$)/i.test(base.slice(origin.length))) {
+    const rest = base.slice(origin.length);
+    if (rest === "" || rest === "/v1") base = `${origin}/anthropic`;
+  }
   if (base.endsWith("/v1")) return `${base}/messages`;
   return `${base}/v1/messages`;
 }

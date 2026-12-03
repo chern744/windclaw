@@ -132,6 +132,7 @@ Because the default workspace is saved, starting `windclaw` from another directo
 - **Custom model ids** can be entered from the model menu or the provider picker even when a list cannot be fetched.
 - **Vision** can be switched off per provider. When off, the image attachment button is disabled and images returned by tools are not sent to the model.
 - **Native search** is enabled per provider and only applies to Anthropic and Gemini. When native search is on, the fallback `web_search` tool is hidden for that provider.
+- **DeepSeek via the Anthropic API** works with either `https://api.deepseek.com`, `https://api.deepseek.com/v1`, or `https://api.deepseek.com/anthropic` as the base URL; Windclaw routes Messages requests to `/anthropic/v1/messages` and lists models from DeepSeek's OpenAI-compatible endpoint.
 
 ### Reasoning and thought chains
 

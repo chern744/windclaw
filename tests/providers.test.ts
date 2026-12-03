@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { anthropicAdapter } from "../src/providers/anthropic.ts";
+import { anthropicAdapter, anthropicEndpoint } from "../src/providers/anthropic.ts";
 import {
   parsePartialToolArguments,
   toolArgsPreviewDue,
@@ -325,6 +325,49 @@ test("OpenAI adapter keeps tool replies contiguous when a tool returns images", 
   } finally {
     await server.close();
   }
+});
+
+test("Anthropic endpoint maps DeepSeek's OpenAI root to its Anthropic path", () => {
+  // DeepSeek serves the Messages protocol under /anthropic; the base URL users
+  // have configured (from the OpenAI-style preset) must still reach it.
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com"),
+    "https://api.deepseek.com/anthropic/v1/messages",
+  );
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com/"),
+    "https://api.deepseek.com/anthropic/v1/messages",
+  );
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com/v1"),
+    "https://api.deepseek.com/anthropic/v1/messages",
+  );
+  // An explicit Anthropic base is left alone.
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com/anthropic"),
+    "https://api.deepseek.com/anthropic/v1/messages",
+  );
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com/anthropic/v1"),
+    "https://api.deepseek.com/anthropic/v1/messages",
+  );
+  // Other providers keep the standard Anthropic rules.
+  assert.equal(anthropicEndpoint("https://api.anthropic.com"), "https://api.anthropic.com/v1/messages");
+  assert.equal(anthropicEndpoint("https://api.anthropic.com/v1"), "https://api.anthropic.com/v1/messages");
+  assert.equal(
+    anthropicEndpoint("https://api.anthropic.com/v1/messages"),
+    "https://api.anthropic.com/v1/messages",
+  );
+  assert.equal(anthropicEndpoint("http://127.0.0.1:8080"), "http://127.0.0.1:8080/v1/messages");
+  assert.equal(
+    anthropicEndpoint("https://proxy.example.com/anthropic"),
+    "https://proxy.example.com/anthropic/v1/messages",
+  );
+  // A lookalike host is not DeepSeek.
+  assert.equal(
+    anthropicEndpoint("https://api.deepseek.com.evil.test/v1"),
+    "https://api.deepseek.com.evil.test/v1/messages",
+  );
 });
 
 test("Anthropic adapter streams text, native search, usage, and tool calls", async () => {

@@ -43,6 +43,22 @@ function sortModels(models: ModelInfo[]): ModelInfo[] {
   return models.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
 }
 
+/**
+ * The OpenAI-compatible base for DeepSeek hosts, or null for anything else.
+ * DeepSeek's Anthropic-compatible endpoint has no /models route, so model
+ * discovery has to go through the OpenAI-compatible endpoint instead.
+ */
+export function deepSeekModelBase(baseUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)deepseek\.com$/i.test(url.hostname)) return null;
+  return `${url.protocol}//${url.host}/v1`;
+}
+
 function looksLikeChatModel(id: string): boolean {
   return !/(embed|embedding|whisper|transcri|tts|text-to-speech|speech|dall-e|moderation|rerank|guard|sora|image-generation)/i.test(
     id,
@@ -112,6 +128,12 @@ async function fetchAnthropicModels(
   signal: AbortSignal,
 ): Promise<ModelInfo[]> {
   if (!options.apiKey) throw new Error("Anthropic requires an API key to list models.");
+  // DeepSeek's Anthropic-compatible endpoint does not implement /models yet,
+  // but its OpenAI-compatible endpoint lists the same models.
+  const deepseekBase = deepSeekModelBase(options.baseUrl);
+  if (deepseekBase) {
+    return fetchOpenAiModels({ ...options, baseUrl: deepseekBase }, signal);
+  }
   const base = options.baseUrl.replace(/\/+$/, "");
   const endpoint = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
   const response = await fetch(`${endpoint}?limit=1000`, {
