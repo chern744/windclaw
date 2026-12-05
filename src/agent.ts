@@ -117,7 +117,12 @@ function messageHasContent(message: ChatMessage): boolean {
 }
 
 /** Local wall-clock time of the machine running the agent (the user's timezone). */
-function localTimestamp(date = new Date()): string {
+/**
+ * Format a stored timestamp in the server's local timezone. Callers pass the
+ * message's own createdAt; never default this to the current clock, because
+ * the stamp goes into the provider prefix that caching depends on.
+ */
+function localTimestamp(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, "0");
   const offset = -date.getTimezoneOffset();
   const sign = offset >= 0 ? "+" : "-";
@@ -130,19 +135,26 @@ function localTimestamp(date = new Date()): string {
 }
 
 /**
- * Tag the newest user request with the local time for the provider payload
- * only. Keeping it out of the system prompt and the stored messages keeps the
- * prompt prefix stable for caching.
+ * Tag every user message with the local time it was sent for the provider
+ * payload only. The tag comes from the message's stored `createdAt`, never
+ * from the current clock: providers cache prompts by exact prefix, so a
+ * moving timestamp would invalidate everything after it on each step and
+ * each later turn. The stored messages stay untouched, so the UI keeps
+ * showing the text as typed.
+ *
+ * The synthetic compaction summary is not a user message and is left alone.
  */
-function stampLatestUserMessage(history: ChatMessage[]): void {
-  for (let index = history.length - 1; index >= 0; index -= 1) {
+function stampUserMessages(history: ChatMessage[]): void {
+  for (let index = 0; index < history.length; index += 1) {
     const message = history[index]!;
-    if (message.role !== "user") continue;
+    if (message.role !== "user" || message.id === "context-summary") continue;
     history[index] = {
       ...message,
-      parts: [...message.parts, { type: "text", text: `[Current time: ${localTimestamp()}]` }],
+      parts: [
+        ...message.parts,
+        { type: "text", text: `[Sent: ${localTimestamp(new Date(message.createdAt))}]` },
+      ],
     };
-    return;
   }
 }
 
@@ -370,7 +382,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
 
     const stepId = randomId(8);
     const history = buildHistory(session);
-    stampLatestUserMessage(history);
+    stampUserMessages(history);
     let streamedText = "";
     let streamedReasoning = "";
     const streamedSearches: SearchPart[] = [];

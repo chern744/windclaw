@@ -495,14 +495,27 @@ test("Anthropic adapter streams text, native search, usage, and tool calls", asy
     const body = server.captured[0]?.body;
     assert.equal(server.captured[0]?.path, "/v1/messages");
     assert.equal(body?.model, "claude-test");
-    assert.equal(body?.system, "You are a test.");
+    // The system prompt is a block array so it can carry a cache breakpoint.
+    assert.deepEqual(body?.system, [
+      { type: "text", text: "You are a test.", cache_control: { type: "ephemeral" } },
+    ]);
     const tools = body?.tools as Array<Record<string, unknown>>;
-    assert.ok(tools.some((tool) => tool.name === "read"));
-    assert.ok(
-      tools.some(
-        (tool) => tool.type === "web_search_20250305" && tool.name === "web_search",
-      ),
-    );
+    const readTool = tools.find((tool) => tool.name === "read");
+    assert.ok(readTool);
+    // The last client tool ends the cached tools prefix; a server tool added
+    // after it must stay unmarked.
+    assert.deepEqual(readTool.cache_control, { type: "ephemeral" });
+    const searchTool = tools.find((tool) => tool.type === "web_search_20250305");
+    assert.ok(searchTool);
+    assert.equal(searchTool.cache_control, undefined);
+    // The last message ends the cached conversation prefix.
+    const sentMessages = body?.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    assert.deepEqual(sentMessages.at(-1)?.content.at(-1)?.cache_control, {
+      type: "ephemeral",
+    });
 
     const searchEvent = events.find((event) => event.type === "search");
     assert.ok(searchEvent && searchEvent.type === "search");
@@ -541,6 +554,99 @@ test("Anthropic adapter streams text, native search, usage, and tool calls", asy
     assert.equal(toolPart?.name, "read");
   } finally {
     await server.close();
+  }
+});
+
+test("Anthropic adapter retries without cache breakpoints when an endpoint rejects them", async () => {
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const parts: Buffer[] = [];
+      for await (const chunk of req) {
+        parts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      captured.push(
+        parts.length === 0
+          ? {}
+          : (JSON.parse(Buffer.concat(parts).toString("utf8")) as Record<string, unknown>),
+      );
+      if (captured.length === 1) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { message: "cache_control: Extra inputs are not permitted" },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 3 } } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Ok." } })}\n\n`,
+      );
+      res.write(`data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+      res.end();
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+  });
+  const port = await listen(server);
+  try {
+    const { events } = await collect(
+      anthropicAdapter(
+        baseRequest({
+          provider: {
+            id: "compat",
+            name: "Compat Mock",
+            kind: "anthropic",
+            baseUrl: `http://127.0.0.1:${port}`,
+            apiKey: "sk-test",
+          },
+          tools: [
+            {
+              name: "read",
+              description: "Read a file",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        }),
+      ),
+    );
+
+    assert.equal(captured.length, 2);
+    const first = captured[0]!;
+    assert.ok(Array.isArray(first.system));
+    const firstTools = first.tools as Array<Record<string, unknown>>;
+    assert.ok(firstTools.some((tool) => tool.cache_control));
+
+    const retry = captured[1]!;
+    assert.equal(retry.system, "You are a test.");
+    const retryTools = retry.tools as Array<Record<string, unknown>>;
+    assert.ok(retryTools.every((tool) => tool.cache_control === undefined));
+    const retryMessages = retry.messages as Array<{
+      content: Array<Record<string, unknown>>;
+    }>;
+    assert.ok(
+      retryMessages.every((message) =>
+        message.content.every((block) => block.cache_control === undefined),
+      ),
+    );
+
+    const text = events
+      .filter((event) => event.type === "text")
+      .map((event) => (event.type === "text" ? event.text : ""))
+      .join("");
+    assert.equal(text, "Ok.");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 

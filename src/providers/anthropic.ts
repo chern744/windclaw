@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ProviderAdapter,
+  ProviderRequest,
   ReasoningPart,
   SearchPart,
   SearchResult,
@@ -18,7 +19,11 @@ import {
   toolArgsPreviewDue,
 } from "./common.ts";
 
-type AnthropicBlock =
+interface CacheControl {
+  type: "ephemeral";
+}
+
+type AnthropicBlock = (
   | { type: "text"; text: string }
   | {
       type: "image";
@@ -32,11 +37,33 @@ type AnthropicBlock =
       tool_use_id: string;
       content: string | AnthropicBlock[];
       is_error?: boolean;
-    };
+    }
+) & { cache_control?: CacheControl };
 
 interface AnthropicMessage {
   role: "user" | "assistant";
   content: AnthropicBlock[];
+}
+
+const CACHE_CONTROL: CacheControl = { type: "ephemeral" };
+
+/**
+ * Move the message cache breakpoint to the last block that can carry one.
+ * Anthropic caches the exact prefix up to a breakpoint, so marking the end of
+ * the request lets the next agent step read everything already sent instead of
+ * processing it again. Thinking blocks are replayed for their signatures and
+ * are not cache breakpoints, so they are skipped.
+ */
+function markLastMessage(messages: AnthropicMessage[]): void {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const blocks = messages[messageIndex]!.content;
+    for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
+      const block = blocks[blockIndex]!;
+      if (block.type === "thinking" || block.type === "redacted_thinking") continue;
+      blocks[blockIndex] = { ...block, cache_control: CACHE_CONTROL };
+      return;
+    }
+  }
 }
 
 // DeepSeek serves the Anthropic Messages protocol under /anthropic, but the
@@ -173,16 +200,36 @@ function searchResultsFromBlock(content: unknown): SearchResult[] {
   return results;
 }
 
-export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapter(request) {
-  const messages = await toAnthropicMessages(request.messages, request.loadImage);
-  if (messages.length === 0) {
-    throw new Error("There is no message to send to Anthropic.");
+/**
+ * Build the Messages request body. With `cache` set, the request carries up to
+ * three ephemeral cache breakpoints — after the tools, after the system
+ * prompt, and at the end of the messages — so each agent step reads the prefix
+ * the previous step already wrote. Anthropic allows at most four breakpoints.
+ */
+function buildBody(
+  request: ProviderRequest,
+  messages: AnthropicMessage[],
+  cache: boolean,
+): Record<string, unknown> {
+  let payloadMessages = messages;
+  if (cache) {
+    // Copy the blocks so a fallback retry can send the same messages unmarked.
+    payloadMessages = messages.map((message) => ({
+      role: message.role,
+      content: message.content.map((block) => ({ ...block })),
+    }));
+    markLastMessage(payloadMessages);
   }
   const body: Record<string, unknown> = {
     model: request.model,
     max_tokens: request.provider.maxTokens ?? 8192,
-    system: request.system,
-    messages,
+    // A system array is what allows a cache breakpoint on the system prompt;
+    // the text itself is unchanged.
+    system:
+      cache && request.system
+        ? [{ type: "text", text: request.system, cache_control: CACHE_CONTROL }]
+        : request.system,
+    messages: payloadMessages,
     stream: true,
   };
   const tools: Array<Record<string, unknown>> = request.tools.map((tool) => ({
@@ -190,6 +237,9 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
     description: tool.description,
     input_schema: tool.parameters,
   }));
+  if (cache && tools.length > 0) {
+    tools[tools.length - 1] = { ...tools[tools.length - 1]!, cache_control: CACHE_CONTROL };
+  }
   if (request.nativeSearch) {
     tools.push({
       type: "web_search_20250305",
@@ -208,6 +258,14 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
       body.max_tokens = thinkingBudget + 1024;
     }
   }
+  return body;
+}
+
+export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapter(request) {
+  const messages = await toAnthropicMessages(request.messages, request.loadImage);
+  if (messages.length === 0) {
+    throw new Error("There is no message to send to Anthropic.");
+  }
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -216,17 +274,33 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
   };
   if (request.provider.apiKey) headers["x-api-key"] = request.provider.apiKey;
 
-  let response: Response;
-  try {
-    response = await fetch(anthropicEndpoint(request.provider.baseUrl), {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: request.signal,
-    });
-  } catch (error) {
-    if (isAbortError(error)) throw error;
-    throw networkError(error, request.provider);
+  const send = async (cache: boolean): Promise<Response> => {
+    try {
+      return await fetch(anthropicEndpoint(request.provider.baseUrl), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(buildBody(request, messages, cache)),
+        signal: request.signal,
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw networkError(error, request.provider);
+    }
+  };
+
+  let response = await send(true);
+  if (response.status === 400) {
+    const bodyText = await response.clone().text().catch(() => "");
+    if (
+      /cache_control|cache control|unknown (field|parameter|property)|extra (inputs|fields|properties)|additional propert|system/i.test(
+        bodyText,
+      )
+    ) {
+      // Anthropic-compatible endpoints may reject the breakpoints or the
+      // system block array. Caching is an optimization, not a requirement, so
+      // retry once without them.
+      response = await send(false);
+    }
   }
   if (!response.ok) throw await responseError(response, request.provider.name);
   if (!response.body) throw new Error(`${request.provider.name} returned an empty stream.`);

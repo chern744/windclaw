@@ -331,6 +331,19 @@ function eventsOf(events: ParsedEvent[], name: string): Record<string, unknown>[
   return events.filter((event) => event.event === name).map((event) => event.data);
 }
 
+/**
+ * A provider caches the exact request prefix, so a later payload must repeat
+ * the earlier one byte for byte (JSON string form here) and only append.
+ */
+function assertExactPrefix(
+  actual: ChatRequest["messages"],
+  prefix: ChatRequest["messages"],
+): void {
+  assert.ok(actual && prefix);
+  assert.ok(actual.length >= prefix.length, "the new payload only appends messages");
+  assert.equal(JSON.stringify(actual.slice(0, prefix.length)), JSON.stringify(prefix));
+}
+
 test("server integration", async (t) => {
   const savedEnv = new Map<string, string | undefined>();
   const envNames = [
@@ -630,6 +643,65 @@ test("server integration", async (t) => {
       const toolNames = (second.tools ?? []).map((item) => item.function?.name);
       assert.ok(toolNames.includes("write"));
       assert.ok(toolNames.includes("read"));
+    });
+
+    await t.test("later steps and turns repeat the previous payload as a prefix", async () => {
+      // The first turn (the test above) made two provider requests: the tool
+      // call step, then the follow-up step. Both are still captured.
+      const turnOne = mock.state.chatRequests.slice(0, 2);
+      assert.equal(turnOne.length, 2);
+      const firstUserContent = (messages: ChatRequest["messages"]): string =>
+        JSON.stringify(messages?.find((message) => message.role === "user")?.content);
+      const firstContent = firstUserContent(turnOne[0]?.messages);
+      assert.match(firstContent, /\[Sent: /, "user messages carry their send time");
+      // The follow-up step starts with everything the tool-call step sent.
+      assertExactPrefix(turnOne[1]?.messages, turnOne[0]?.messages);
+
+      // Use a separate conversation so the session the later persistence test
+      // inspects stays as the first turn left it.
+      const requestsBefore = mock.state.chatRequests.length;
+      const first = await chat(base, {
+        text: "Create the file",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(first.status, 200);
+      const prefixSession = String(eventsOf(first.events, "session")[0]?.id ?? "");
+      const second = await chat(base, {
+        text: "Now summarise",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId: prefixSession,
+      });
+      assert.equal(second.status, 200);
+      const captured = mock.state.chatRequests.slice(requestsBefore);
+      // Two requests for the first turn (tool call + reply); the second turn
+      // already has a tool result in its history, so it answers in one.
+      assert.equal(captured.length, 3);
+
+      // A later step of the same turn appends to the earlier payload.
+      assertExactPrefix(captured[1]?.messages, captured[0]?.messages);
+      // The next turn starts with the previous turn's final request, so the
+      // whole earlier conversation is a cache hit instead of a re-read.
+      assertExactPrefix(captured[2]?.messages, captured[1]?.messages);
+      assert.equal(
+        JSON.stringify(captured[2]?.system),
+        JSON.stringify(captured[1]?.system),
+        "the system prompt is unchanged between turns",
+      );
+      assert.equal(
+        JSON.stringify(captured[2]?.tools),
+        JSON.stringify(captured[1]?.tools),
+        "the tool definitions are unchanged between turns",
+      );
+      // The earlier user message keeps the timestamp it was sent with rather
+      // than being restamped with the current clock.
+      assert.equal(
+        firstUserContent(captured[2]?.messages),
+        firstUserContent(captured[0]?.messages),
+        "the first user message is byte-identical on a later turn",
+      );
+      await api(base, `/api/sessions/${prefixSession}`, { method: "DELETE" });
     });
 
     await t.test("the agent asks the user mid-turn and continues with the reply", async () => {
