@@ -40,7 +40,7 @@ interface CliArgs {
   workspace?: string;
   port: number;
   host: string;
-  noOpen: boolean;
+  open: boolean;
   readOnly: boolean;
   plain: boolean;
   pathOnly: boolean;
@@ -65,7 +65,7 @@ function parseArgs(argv: string[]): CliArgs {
     version: false,
     port: DEFAULT_PORT,
     host: "127.0.0.1",
-    noOpen: process.env.WINDCLAW_NO_OPEN === "1",
+    open: false,
     readOnly: false,
     plain: false,
     pathOnly: false,
@@ -115,8 +115,8 @@ function parseArgs(argv: string[]): CliArgs {
         case "--host":
           args.host = takeValue();
           break;
-        case "--no-open":
-          args.noOpen = true;
+        case "--open":
+          args.open = true;
           break;
         case "--read-only":
           args.readOnly = true;
@@ -163,7 +163,7 @@ Options:
                           (default: the last folder chosen in the web UI, else cwd)
       --port <port>       Web server port (default: ${DEFAULT_PORT})
       --host <host>       Host to bind (default: 127.0.0.1)
-      --no-open           Do not open the browser
+      --open              Open the browser after the server starts
       --read-only         Disable file write, edit, and shell tools for this run
       --plain             Plain output (providers)
       --path              Print only the config path (config)
@@ -435,7 +435,7 @@ async function commandServe(args: CliArgs): Promise<number> {
   console.log("");
   console.log(dim("  Press Ctrl+C to stop."));
 
-  if (!args.noOpen) openBrowser(running.url);
+  if (args.open) openBrowser(running.url);
 
   let closing = false;
   const shutdown = async (): Promise<void> => {

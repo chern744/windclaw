@@ -67,7 +67,7 @@ Options:
                         (default: last chosen in the web UI, else the current directory)
     --port <port>       Web server port (default: 4317)
     --host <host>       Address to bind (default: 127.0.0.1)
-    --no-open           Do not open the browser
+    --open              Open the browser after the server starts
     --read-only         Disable file write, edit, and shell tools for this run
     --plain             Plain output (providers)
     --path              Print only the config path (config)
@@ -79,7 +79,7 @@ Examples:
 
 ```bash
 windclaw --workspace ../my-project
-windclaw serve --port 4400 --no-open
+windclaw serve --port 4400 --open
 windclaw models openai
 windclaw config --path
 ```
@@ -296,7 +296,7 @@ The generated completions cover commands, options, completion shells, and config
 npm install
 npm run typecheck     # tsc --noEmit
 npm test              # run the test suite
-npm run dev           # node --watch src/cli.ts serve --no-open
+npm run dev           # node --watch src/cli.ts serve
 npm start             # node src/cli.ts
 ```
 

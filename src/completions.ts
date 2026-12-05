@@ -13,8 +13,8 @@ _windclaw() {
   fi
 
   local commands="serve models providers config completions help"
-  local global_opts="-h --help -v --version -w --workspace --port --host --no-open --read-only --plain --path"
-  local serve_opts="--port --host --workspace --no-open --read-only -h --help"
+  local global_opts="-h --help -v --version -w --workspace --port --host --open --read-only --plain --path"
+  local serve_opts="--port --host --workspace --open --read-only -h --help"
 
   case "\$prev" in
     -w|--workspace)
@@ -87,7 +87,7 @@ _windclaw() {
     '(-w --workspace)'{-w,--workspace}'[Workspace directory]:directory:_files -/' \
     '--port[Web server port]:port:' \
     '--host[Host to bind]:host:' \
-    '--no-open[Do not open the browser]' \
+    '--open[Open the browser after the server starts]' \
     '--read-only[Disable file write and edit tools]' \
     '--plain[Plain output]' \
     '--path[Print the config path]' \
@@ -115,7 +115,7 @@ _windclaw() {
             '--port[Web server port]:port:' \
             '--host[Host to bind]:host:' \
             '(-w --workspace)'{-w,--workspace}'[Workspace directory]:directory:_files -/' \
-            '--no-open[Do not open the browser]' \
+            '--open[Open the browser after the server starts]' \
             '--read-only[Disable file write and edit tools]'
           ;;
       esac
@@ -141,7 +141,7 @@ complete -c windclaw -s v -l version -d "Show version"
 complete -c windclaw -s w -l workspace -r -a "(__fish_complete_directories)" -d "Workspace directory"
 complete -c windclaw -l port -r -d "Web server port"
 complete -c windclaw -l host -r -d "Host to bind"
-complete -c windclaw -l no-open -d "Do not open the browser"
+complete -c windclaw -l open -d "Open the browser after the server starts"
 complete -c windclaw -l read-only -d "Disable file write and edit tools"
 complete -c windclaw -l plain -d "Plain output"
 complete -c windclaw -l path -d "Print the config path"
@@ -156,8 +156,8 @@ Register-ArgumentCompleter -Native -CommandName windclaw -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $commands = @('serve', 'models', 'providers', 'config', 'completions', 'help')
-    $serveOptions = @('--port', '--host', '--workspace', '--no-open', '--read-only', '--help')
-    $globalOptions = @('--help', '--version', '--workspace', '--port', '--host', '--no-open', '--read-only')
+    $serveOptions = @('--port', '--host', '--workspace', '--open', '--read-only', '--help')
+    $globalOptions = @('--help', '--version', '--workspace', '--port', '--host', '--open', '--read-only')
 
     $elements = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.ToString() })
     $command = if ($elements.Count -gt 0) { $elements[0] } else { '' }

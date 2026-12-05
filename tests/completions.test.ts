@@ -13,7 +13,7 @@ function runCli(args: string[]): { stdout: string; status: number } {
     const stdout = execFileSync(process.execPath, [cli, ...args], {
       cwd: projectRoot,
       encoding: "utf8",
-      env: { ...process.env, NO_COLOR: "1", WINDCLAW_NO_OPEN: "1" },
+      env: { ...process.env, NO_COLOR: "1" },
     });
     return { stdout, status: 0 };
   } catch (error) {
@@ -29,6 +29,10 @@ test("every shell completion mentions the commands and writes real shell variabl
     for (const command of ["serve", "models", "providers", "config", "completions", "help"]) {
       assert.ok(script.includes(command), `${shell} script is missing ${command}`);
     }
+    assert.ok(
+      script.includes("--open") || script.includes("-l open"),
+      `${shell} script is missing --open`,
+    );
     assert.doesNotMatch(script, /\\\$/, `${shell} script contains an escaped dollar sign`);
     assert.ok(script.startsWith("#"), `${shell} script should start with a comment`);
   }
