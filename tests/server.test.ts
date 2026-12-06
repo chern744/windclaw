@@ -182,16 +182,23 @@ async function startMockProvider(): Promise<MockProvider> {
         if (!usedTools) {
           const wantsAsk = /\bask\b/i.test(lastUserText);
           const wantsOutside = /\boutside\b/i.test(lastUserText);
+          const wantsRename = /\brename\b/i.test(lastUserText);
           const args = wantsAsk
             ? JSON.stringify({
                 question: "Which flavor should the demo use?",
                 choices: ["Vanilla", "Chocolate"],
               })
-            : wantsOutside
-              ? JSON.stringify({ path: "../outside-elev/x.txt", content: "granted write\n" })
-              : JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
-          const toolName = wantsAsk ? "ask_user" : "write";
-          const callId = wantsAsk ? "call_mock_ask" : "call_mock_1";
+            : wantsRename
+              ? JSON.stringify({ title: "Renamed by mock" })
+              : wantsOutside
+                ? JSON.stringify({ path: "../outside-elev/x.txt", content: "granted write\n" })
+                : JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
+          const toolName = wantsAsk ? "ask_user" : wantsRename ? "rename_session" : "write";
+          const callId = wantsAsk
+            ? "call_mock_ask"
+            : wantsRename
+              ? "call_mock_rename"
+              : "call_mock_1";
           const fragments = args.match(/[\s\S]{1,8}/g) ?? [args];
           for (let index = 0; index < fragments.length; index += 1) {
             res.write(
@@ -230,9 +237,23 @@ async function startMockProvider(): Promise<MockProvider> {
           return;
         }
 
+        // The first follow-up step of a steering turn waits briefly so the
+        // test can slip a message in while the agent is mid-turn.
+        const steered = messages.some(
+          (message) =>
+            message.role === "user" &&
+            typeof message.content === "string" &&
+            message.content.includes("steer add"),
+        );
+        if (/\bsteer\b/i.test(lastUserText) && !steered) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 500));
+        }
         writeSse(res, [
-          { id: "mock", choices: [{ index: 0, delta: { content: "All " } }] },
-          { id: "mock", choices: [{ index: 0, delta: { content: "done." } }] },
+          { id: "mock", choices: [{ index: 0, delta: { content: steered ? "Steered." : "All " } }] },
+          {
+            id: "mock",
+            choices: [{ index: 0, delta: { content: steered ? "" : "done." } }],
+          },
           {
             choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
             usage: { prompt_tokens: 12, completion_tokens: 3 },
@@ -398,6 +419,7 @@ test("server integration", async (t) => {
           allowShell: boolean;
           allowBrowser: boolean;
           browserHeadless: boolean;
+          browserPath?: string;
           shellTimeoutSeconds: number;
           defaultProvider?: string;
           defaultModel?: string;
@@ -422,6 +444,7 @@ test("server integration", async (t) => {
           allowShell: true,
           allowBrowser: false,
           browserHeadless: true,
+          browserPath: "  custom/chrome.exe  ",
           shellTimeoutSeconds: 900,
           systemPromptExtra: "Be brief.",
           defaultProvider: "mock",
@@ -442,6 +465,7 @@ test("server integration", async (t) => {
       assert.equal(result.body.config.allowShell, true);
       assert.equal(result.body.config.allowBrowser, false);
       assert.equal(result.body.config.browserHeadless, true);
+      assert.equal(result.body.config.browserPath, path.resolve("custom/chrome.exe"));
       assert.equal(result.body.config.shellTimeoutSeconds, 900);
       assert.equal(result.body.config.defaultProvider, "mock");
       assert.equal(result.body.config.defaultModel, "mock-chat");
@@ -702,6 +726,147 @@ test("server integration", async (t) => {
         "the first user message is byte-identical on a later turn",
       );
       await api(base, `/api/sessions/${prefixSession}`, { method: "DELETE" });
+    });
+
+    await t.test("the model can rename the conversation", async () => {
+      const result = await chat(base, {
+        text: "rename this conversation",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(result.status, 200);
+      const sessionEvents = eventsOf(result.events, "session");
+      const renamedSessionId = String(sessionEvents[0]?.id ?? "");
+      assert.ok(renamedSessionId);
+      assert.ok(
+        sessionEvents.some((event) => event.title === "Renamed by mock"),
+        "the rename is announced on the turn stream",
+      );
+      const done = eventsOf(result.events, "done")[0] as
+        | { session?: { title?: string } }
+        | undefined;
+      assert.equal(done?.session?.title, "Renamed by mock");
+      const listed = await api<{ sessions: Array<{ id: string; title: string }> }>(
+        base,
+        "/api/bootstrap",
+      );
+      assert.equal(
+        listed.body.sessions.find((item) => item.id === renamedSessionId)?.title,
+        "Renamed by mock",
+      );
+      assert.ok(
+        (mock.state.chatRequests.at(-2)?.tools ?? []).some(
+          (item) => item.function?.name === "rename_session",
+        ),
+        "the rename tool is offered to the model",
+      );
+      await api(base, `/api/sessions/${renamedSessionId}`, { method: "DELETE" });
+    });
+
+    await t.test("a message sent while the agent works joins the next request", async () => {
+      const requestsBefore = mock.state.chatRequests.length;
+      const response = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "steer start",
+          providerId: "mock",
+          model: "mock-chat",
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      assert.equal(response.status, 200);
+
+      const events: ParsedEvent[] = [];
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let steerSessionId = "";
+      let steerResult: ApiResult<{ ok?: boolean; queued?: boolean }> | undefined;
+      let sawDone = false;
+      while (!sawDone) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index: number;
+        while ((index = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          let event = "message";
+          const dataLines: string[] = [];
+          for (const line of block.replace(/\r\n/g, "\n").split("\n")) {
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+          }
+          if (dataLines.length === 0) continue;
+          const data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          events.push({ event, data });
+          if (event === "session") steerSessionId = String(data.id ?? "");
+          if (event === "tool_end" && !steerResult) {
+            // The agent is between steps now: the second provider request is
+            // in flight (the mock holds it briefly), so this arrives mid-turn.
+            steerResult = await api(base, "/api/chat", {
+              method: "POST",
+              body: {
+                text: "steer add",
+                providerId: "mock",
+                model: "mock-chat",
+                sessionId: steerSessionId,
+                messageId: "0123456789abcdef",
+              },
+            });
+          }
+          if (event === "done") sawDone = true;
+        }
+      }
+      assert.ok(sawDone);
+      assert.ok(steerResult, "the steer was sent while the tool call ran");
+      assert.equal(steerResult.status, 202);
+      assert.equal(steerResult.body.queued, true);
+
+      // The message reached the running turn and was announced once.
+      const users = eventsOf(events, "user");
+      assert.equal(users.length, 1);
+      assert.match(JSON.stringify(users[0]?.message), /steer add/);
+
+      const captured = mock.state.chatRequests.slice(requestsBefore);
+      // Depending on how fast the message arrives, it lands either at the next
+      // step boundary (two requests in the turn) or just after it started
+      // (one extra step). Either way the final request must carry it.
+      assert.ok(captured.length >= 2);
+      const steerMessages = (request: ChatRequest) =>
+        (request.messages ?? []).filter(
+          (message) =>
+            message.role === "user" &&
+            typeof message.content === "string" &&
+            message.content.includes("steer add"),
+        );
+      const steeredRequest = captured.findLast((request) => steerMessages(request).length > 0);
+      assert.ok(steeredRequest, "a provider request carried the steer");
+      assert.equal(steeredRequest, captured.at(-1), "the steer reached the last request");
+      const steeredMessages = steeredRequest.messages ?? [];
+      const lastUserIndex = steeredMessages.findLastIndex(
+        (message) => message.role === "user",
+      );
+      const lastUser = steeredMessages[lastUserIndex];
+      const lastUserContent = typeof lastUser?.content === "string" ? lastUser.content : "";
+      assert.match(lastUserContent, /steer add/);
+      assert.match(lastUserContent, /\[Sent: /);
+      // The steer lands after the tool result, keeping calls paired.
+      const toolIndex = steeredMessages.findLastIndex((message) => message.role === "tool");
+      assert.ok(toolIndex >= 0 && lastUserIndex > toolIndex);
+
+      const assistants = eventsOf(events, "assistant");
+      const final = assistants[assistants.length - 1] as
+        | { message: { parts: Array<{ type: string; text?: string }> } }
+        | undefined;
+      const finalText = (final?.message.parts ?? [])
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("");
+      assert.equal(finalText, "Steered.");
+      await api(base, `/api/sessions/${steerSessionId}`, { method: "DELETE" });
     });
 
     await t.test("the agent asks the user mid-turn and continues with the reply", async () => {
@@ -1471,6 +1636,114 @@ test("server integration", async (t) => {
         ),
         "the retried request should carry the summary",
       );
+    });
+
+    await t.test("an idle conversation can be compacted on demand", async () => {
+      const first = await chat(base, {
+        text: `hello ${"context ".repeat(400)}`,
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(first.status, 200);
+      const sessionId = (eventsOf(first.events, "session")[0] as { id: string }).id;
+      const second = await chat(base, {
+        text: "plain follow-up before compacting",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(second.status, 200);
+
+      const before = await api<{
+        session: { messages: Array<{ id: string }>; compaction?: unknown };
+      }>(base, `/api/sessions/${sessionId}`);
+      assert.equal(before.status, 200);
+      assert.equal(before.body.session.compaction, undefined);
+
+      const requestsBefore = mock.state.chatRequests.length;
+      const result = await chat(base, {
+        compact: true,
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(result.status, 200);
+      const compacted = eventsOf(result.events, "compacted");
+      assert.equal(compacted.length, 1);
+      assert.match(String(compacted[0]?.summary), /greeted the assistant/i);
+      assert.equal(eventsOf(result.events, "assistant").length, 0, "no model turn starts");
+      assert.equal(eventsOf(result.events, "user").length, 0, "no user message is stored");
+
+      // Compacting only asks the provider for the summary; it sends no tools.
+      const requests = mock.state.chatRequests.slice(requestsBefore);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0]?.tools?.length ?? 0, 0);
+
+      const stored = await api<{
+        session: { messages: Array<{ id: string }>; compaction?: { summary: string } };
+      }>(base, `/api/sessions/${sessionId}`);
+      assert.equal(stored.status, 200);
+      assert.ok(stored.body.session.compaction);
+      assert.equal(
+        stored.body.session.messages.length,
+        before.body.session.messages.length,
+        "the history keeps its messages",
+      );
+
+      const next = await chat(base, {
+        text: "plain follow-up after compacting",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(next.status, 200);
+      assert.ok(
+        (mock.state.chatRequests.at(-1)?.messages ?? []).some(
+          (message) =>
+            typeof message.content === "string" &&
+            message.content.includes("Summary of the earlier conversation"),
+        ),
+        "the next turn reuses the stored summary",
+      );
+    });
+
+    await t.test("compacting is refused while a turn is running", async () => {
+      const first = await chat(base, {
+        text: "hello, then warm up",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(first.status, 200);
+      const sessionId = (eventsOf(first.events, "session")[0] as { id: string }).id;
+
+      const requestCount = mock.state.chatRequests.length;
+      const pending = chat(base, {
+        text: "block this turn for a moment",
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      let started = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (mock.state.chatRequests.length > requestCount) {
+          started = true;
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(started, true, "the blocking turn should reach the provider");
+
+      const refused = await chat(base, {
+        compact: true,
+        providerId: "mock",
+        model: "mock-chat",
+        sessionId,
+      });
+      assert.equal(refused.status, 409);
+      assert.match(String(JSON.parse(refused.raw).error), /Stop the current response/);
+
+      const finished = await pending;
+      assert.equal(finished.status, 200);
     });
 
     await t.test("each chat keeps an isolated, changeable workspace", async () => {

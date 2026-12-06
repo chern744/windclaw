@@ -431,20 +431,27 @@ class BrowserSession {
   private port = 0;
   private profileDir: string;
   private headless: boolean;
+  /** Browser executable chosen in Settings; empty means auto-detect. */
+  private executable?: string;
   private tabs = new Map<string, TabEntry>();
   private active: TabEntry | null = null;
   private running = false;
   private browserPid: number | null = null;
   private generation = 0;
 
-  constructor(options: { profileDir: string; headless: boolean }) {
+  constructor(options: { profileDir: string; headless: boolean; executable?: string }) {
     this.profileDir = options.profileDir;
     this.headless = options.headless;
+    this.executable = options.executable?.trim() || undefined;
     this.generation = nextGeneration();
   }
 
-  matchesHeadless(headless: boolean): boolean {
-    return this.running && this.headless === headless;
+  matches(options: { headless: boolean; executable?: string }): boolean {
+    return (
+      this.running &&
+      this.headless === options.headless &&
+      this.executable === (options.executable?.trim() || undefined)
+    );
   }
 
   /** Launch the browser — or adopt one already running on this profile. */
@@ -468,10 +475,16 @@ class BrowserSession {
       await sleep(300);
     }
 
-    const executable = findBrowserExecutable();
+    const configured = this.executable || process.env.WINDCLAW_BROWSER_PATH?.trim() || "";
+    if (configured && !fs.existsSync(configured)) {
+      throw new Error(
+        `The configured browser executable was not found: ${configured}. Update the browser path in Settings or WINDCLAW_BROWSER_PATH.`,
+      );
+    }
+    const executable = findBrowserExecutable(configured);
     if (!executable) {
       throw new Error(
-        "No Chromium-based browser found for automation. Install Microsoft Edge or Google Chrome, or set WINDCLAW_BROWSER_PATH to a browser executable.",
+        "No Chromium-based browser found for automation. Install Microsoft Edge or Google Chrome, set the browser executable in Settings, or set WINDCLAW_BROWSER_PATH to a browser executable.",
       );
     }
     const args = [
@@ -517,7 +530,7 @@ class BrowserSession {
     }
     await this.stop();
     throw new Error(
-      "The browser did not expose a debugging port in time. Check WINDCLAW_BROWSER_PATH and that the browser starts on its own.",
+      "The browser did not expose a debugging port in time. Check the browser path in Settings (or WINDCLAW_BROWSER_PATH) and that the browser starts on its own.",
     );
   }
 
@@ -1017,14 +1030,16 @@ export function browserProfileDir(): string {
 async function getBrowserSession(options: {
   profileDir: string;
   headless: boolean;
+  executable?: string;
 }): Promise<BrowserSession> {
+  const wanted = { headless: options.headless, executable: options.executable };
   for (;;) {
-    if (session?.matchesHeadless(options.headless)) return session;
+    if (session?.matches(wanted)) return session;
     if (launching) {
-      // Another caller is mid-launch; share its outcome. If the headless
-      // preference changed while it launched, stop it and try again.
+      // Another caller is mid-launch; share its outcome. If the launch options
+      // changed while it launched, stop it and try again.
       const started = await launching;
-      if (started.matchesHeadless(options.headless)) return started;
+      if (started.matches(wanted)) return started;
       await stopBrowser();
       continue;
     }
@@ -1049,10 +1064,15 @@ async function getBrowserSession(options: {
  */
 export async function withBrowser<T>(
   headless: boolean,
+  executable: string | undefined,
   action: (session: BrowserSession) => Promise<T>,
 ): Promise<T> {
   const run = async (): Promise<T> => {
-    const current = await getBrowserSession({ profileDir: browserProfileDir(), headless });
+    const current = await getBrowserSession({
+      profileDir: browserProfileDir(),
+      headless,
+      executable,
+    });
     return await action(current);
   };
   try {

@@ -453,6 +453,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     broadcastEvent("turn", { sessionId, running });
   };
   const activeSessionIds = new Set<string>();
+  // Steering: a message sent while its conversation is responding waits here
+  // until the agent reaches a step boundary, then joins the next request.
+  const steerQueues = new Map<string, ChatMessage[]>();
+  const takeSteering = (sessionId: string): ChatMessage[] => {
+    const queued = steerQueues.get(sessionId);
+    if (!queued || queued.length === 0) return [];
+    steerQueues.delete(sessionId);
+    return queued;
+  };
   // A QQ turn has no chat stream of its own: mirror its progress and running
   // state to every connected page, and treat it like a web turn for the
   // guards that keep two turns off one session.
@@ -465,6 +474,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       else activeSessionIds.delete(sessionId);
       broadcastTurn(sessionId, running);
     },
+    takeSteering: (sessionId: string): ChatMessage[] => takeSteering(sessionId),
   };
   startQqBot(config, undefined, broadcastSession, qqHooks);
 
@@ -498,6 +508,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         typeof body.allowBrowser === "boolean" ? body.allowBrowser : config.allowBrowser,
       browserHeadless:
         typeof body.browserHeadless === "boolean" ? body.browserHeadless : config.browserHeadless,
+      browserPath:
+        typeof body.browserPath === "string" ? body.browserPath : config.browserPath,
       shellTimeoutSeconds:
         typeof body.shellTimeoutSeconds === "number"
           ? body.shellTimeoutSeconds
@@ -668,6 +680,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     res: http.ServerResponse,
   ): Promise<void> => {
     const body = await readJson(req, 2 * 1024 * 1024);
+    // A compact request reuses this endpoint's provider/session setup but
+    // starts no model turn and stores no user message.
+    const compactOnly = body.compact === true;
     const text = stringField(body, "text", { max: 100_000 });
     const requestedProviderId = stringField(body, "providerId") || undefined;
     const requestedModel = stringField(body, "model", { max: 200 });
@@ -713,7 +728,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
       images.push(image);
     }
-    if (!text && images.length === 0) {
+    if (!compactOnly && !text && images.length === 0) {
       throw new HttpError(400, "Write a message or attach an image.");
     }
     if (images.length > 0 && !visionEnabled(provider)) {
@@ -732,6 +747,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (!found) throw new HttpError(404, "Session not found.");
       session = found;
     } else {
+      if (compactOnly) {
+        throw new HttpError(400, "Open a conversation before compacting it.");
+      }
       const initialWorkspace = requestedWorkspace
         ? resolveWorkspacePath(requestedWorkspace, defaultWorkspace)
         : defaultWorkspace;
@@ -742,11 +760,37 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         session.agentSettings = normalizeAgentSettings(body.agentSettings as Record<string, unknown>);
       }
     }
+
+    const parts: ChatMessage["parts"] = [];
+    if (text) parts.push({ type: "text", text });
+    parts.push(...images);
+    const clientMessageId =
+      /^[a-f0-9]{16}$/.test(requestedMessageId) &&
+      !session.messages.some((message) => message.id === requestedMessageId)
+        ? requestedMessageId
+        : randomId(8);
+    const userMessage: ChatMessage = {
+      id: clientMessageId,
+      role: "user",
+      parts,
+      createdAt: Date.now(),
+    };
+
     if (activeSessionIds.has(session.id)) {
-      throw new HttpError(409, "This conversation is already responding. Stop it before sending another message.");
+      if (compactOnly) {
+        throw new HttpError(409, "Stop the current response before compacting.");
+      }
+      // The conversation is mid-turn: hold the message for the running agent,
+      // which appends it before its next provider request. Nothing is written
+      // to the session here — the agent owns that file until its turn ends.
+      const queued = steerQueues.get(session.id) ?? [];
+      if (!queued.some((message) => message.id === userMessage.id)) {
+        queued.push(userMessage);
+        steerQueues.set(session.id, queued);
+      }
+      sendJson(res, 202, { ok: true, queued: true, sessionId: session.id, message: userMessage });
+      return;
     }
-    session.providerId = provider.id;
-    session.model = model;
     // Per-session agent settings override the global defaults for this turn.
     const agentSettings = session.agentSettings;
     const effectiveConfig = agentSettings
@@ -764,32 +808,22 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       session.workspace || defaultWorkspace,
       defaultWorkspace,
     );
-    session.workspace = runWorkspace;
 
-    const parts: ChatMessage["parts"] = [];
-    if (text) parts.push({ type: "text", text });
-    parts.push(...images);
-    const clientMessageId =
-      /^[a-f0-9]{16}$/.test(requestedMessageId) &&
-      !session.messages.some((message) => message.id === requestedMessageId)
-        ? requestedMessageId
-        : randomId(8);
-    const userMessage: ChatMessage = {
-      id: clientMessageId,
-      role: "user",
-      parts,
-      createdAt: Date.now(),
-    };
-    session.messages.push(userMessage);
-    sessions.save(session, provider.id, model);
+    if (!compactOnly) {
+      session.providerId = provider.id;
+      session.model = model;
+      session.workspace = runWorkspace;
+      session.messages.push(userMessage);
+      sessions.save(session, provider.id, model);
 
-    if (config.defaultProvider !== provider.id || config.defaultModel !== model) {
-      config.defaultProvider = provider.id;
-      config.defaultModel = model;
-      try {
-        saveConfig(config);
-      } catch {
-        // Preference persistence is best-effort.
+      if (config.defaultProvider !== provider.id || config.defaultModel !== model) {
+        config.defaultProvider = provider.id;
+        config.defaultModel = model;
+        try {
+          saveConfig(config);
+        } catch {
+          // Preference persistence is best-effort.
+        }
       }
     }
 
@@ -878,6 +912,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           break;
         case "assistant":
           send("assistant", { message: event.message });
+          break;
+        case "user":
+          send("user", { message: event.message });
           break;
         case "elevation":
           send("elevation", {
@@ -968,19 +1005,57 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     let result: RunAgentResult | undefined;
     try {
-      result = await runAgent({
-        session,
-        config: effectiveConfig,
-        provider: effectiveProvider,
-        model,
-        workspace: runWorkspace,
-        readOnly,
-        sessions,
-        media,
-        emit,
-        signal: controller.signal,
-        onElevation,
-      });
+      for (;;) {
+        const turn = await runAgent({
+          session,
+          config: effectiveConfig,
+          provider: effectiveProvider,
+          model,
+          workspace: runWorkspace,
+          readOnly,
+          sessions,
+          media,
+          emit,
+          signal: controller.signal,
+          onElevation,
+          // Only the first pass compacts; a message steered in during it is
+          // answered by the follow-up run.
+          compactOnly: compactOnly && result === undefined,
+          takeSteering: () => takeSteering(session.id),
+          renameSession: (title) => {
+            session.title = titleFromText(title);
+            sessions.save(session);
+            broadcastSession(session);
+            send("session", toSessionMeta(session));
+            return session.title;
+          },
+        });
+        if (result) {
+          const input = result.usage.input;
+          const output = result.usage.output;
+          if (turn.usage.input !== undefined) result.usage.input = (input ?? 0) + turn.usage.input;
+          if (turn.usage.output !== undefined) result.usage.output = (output ?? 0) + turn.usage.output;
+          result.stopped = result.stopped || turn.stopped;
+          result.error ??= turn.error;
+        } else {
+          result = turn;
+        }
+        // Close the narrow gap between the agent's last steering check and its
+        // return: anything queued there still belongs to this turn. When the
+        // turn is still healthy, run once more so the message gets an answer.
+        const leftover = takeSteering(session.id);
+        if (leftover.length === 0) break;
+        for (const message of leftover) {
+          session.messages.push(message);
+          emit({ type: "user", message });
+        }
+        try {
+          sessions.save(session);
+        } catch {
+          // Keep going; the next run still sees the messages in memory.
+        }
+        if (turn.stopped || turn.error) break;
+      }
     } catch (error) {
       if (!clientGone) {
         send("error", { message: `Unexpected error: ${errorMessage(error)}` });

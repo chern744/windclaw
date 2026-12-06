@@ -533,7 +533,34 @@ test("summarizeToolInput formats common tool calls", () => {
   assert.equal(summarizeToolInput("shell_stop", { id: "abc123" }), "stop shell abc123");
   assert.equal(summarizeToolInput("ask_user", { question: "Which one?" }), "ask Which one?");
   assert.equal(summarizeToolInput("ask_user", {}), "ask user");
+  assert.equal(summarizeToolInput("rename_session", { title: "Fix login" }), "rename “Fix login”");
+  assert.equal(summarizeToolInput("rename_session", {}), "rename chat");
   assert.equal(summarizeToolInput("mystery", null), "mystery");
+});
+
+test("rename_session is available only with a host callback", async () => {
+  const fix = fixture();
+  try {
+    assert.equal(findTool(toolsFor(fix), "rename_session"), undefined);
+    const titles: string[] = [];
+    const tools = toolsFor(fix, {
+      renameSession: (title) => {
+        titles.push(title);
+        return title.toUpperCase();
+      },
+    });
+    const outcome = await run(tools, "rename_session", { title: "  fix login flow  " });
+    assert.equal(outcome.isError, false);
+    assert.equal(outcome.summary, "FIX LOGIN FLOW");
+    assert.match(outcome.content, /Conversation renamed to "FIX LOGIN FLOW"/);
+    assert.deepEqual(titles, ["fix login flow"]);
+    await assert.rejects(
+      tool(tools, "rename_session").run({ title: "   " }, signal()),
+      /must not be empty/,
+    );
+  } finally {
+    fix.cleanup();
+  }
 });
 
 test("browser tools follow the allowBrowser gate", () => {

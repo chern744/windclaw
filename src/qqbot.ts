@@ -20,7 +20,7 @@ import path from "node:path";
 import { randomId, sleep, truncate } from "./util.ts";
 import { windclawHome } from "./config.ts";
 import { runAgent, type AgentEvent } from "./agent.ts";
-import { MediaStore, SessionStore } from "./storage.ts";
+import { MediaStore, SessionStore, titleFromText } from "./storage.ts";
 import { answerAsk } from "./asks.ts";
 import {
   cancelElevationsForSession,
@@ -551,6 +551,8 @@ interface QqBotHooks {
   onAgentEvent?: (sessionId: string, event: AgentEvent) => void;
   /** Fires when a QQ turn starts and when it has fully unwound. */
   onTurnState?: (sessionId: string, running: boolean) => void;
+  /** Messages typed in the web UI while this QQ turn runs. */
+  takeSteering?: (sessionId: string) => ChatMessage[];
 }
 
 interface QqBotState {
@@ -1269,6 +1271,13 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
       emit,
       signal: controller.signal,
       extraRoots: grantedRoots,
+      takeSteering: () => current.hooks?.takeSteering?.(session.id) ?? [],
+      renameSession: (title) => {
+        session.title = titleFromText(title);
+        current.sessions.save(session);
+        current.notify?.(session);
+        return session.title;
+      },
       onElevation: async (request) => {
         const { wait } = requestElevation({
           sessionKey: chat.key,
@@ -1288,6 +1297,11 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
     current.turns.delete(chat.key);
     current.turnSessions.delete(chat.key);
     current.hooks?.onTurnState?.(session.id, false);
+  }
+  // A web message may land just after the agent's last steering check. Keep it
+  // in the conversation so it survives this turn and reaches the next one.
+  for (const message of current.hooks?.takeSteering?.(session.id) ?? []) {
+    session.messages.push(message);
   }
   // Persist the conversation so the session survives restarts and shows up in
   // the web sidebar. Plain-text turns are otherwise only in memory.

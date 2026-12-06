@@ -23,7 +23,7 @@ npm install
 npm start
 ```
 
-Windclaw starts at **http://127.0.0.1:4317** and opens your browser. New chats start in your last chosen default workspace, or the current directory on first run. Each conversation then keeps its own folder, which you can change independently.
+Windclaw starts at **http://127.0.0.1:4317**. It does not open a browser unless you pass `--open`. New chats start in your last chosen default workspace, or the current directory on first run. Each conversation then keeps its own folder, which you can change independently.
 
 To run `windclaw` from **any directory**, link the package once:
 
@@ -120,6 +120,16 @@ The workspace is the only folder the agent's file tools can read or edit. Each c
 
 Because the default workspace is saved, starting `windclaw` from another directory reopens your last project for new chats. Use `--workspace` when you want a different default for a single run.
 
+## Steering and conversation titles
+
+The message box stays active while the agent is responding. Sending a message then **steers** the running turn instead of starting a second one: the text is appended to the conversation at the next safe step boundary and included in the agent's next model request, so it can adjust course without being stopped and restarted. The message appears in the chat immediately.
+
+The tool card dropdown shows each tool's input as soon as the call is generated — the shell command, file path, search query, or the tool's arguments — and keeps updating while the arguments stream, instead of staying empty until the tool finishes.
+
+The agent can rename the conversation with the `rename_session` tool when it understands the topic. The new title appears in the sidebar and page title right away. You can still rename a chat manually from the conversation list.
+
+When no response is running, the **Compact** key next to the context meter summarizes the older messages immediately instead of waiting for the automatic threshold. The compaction streams into the chat and the full history stays on disk.
+
 ## Providers and models
 
 | Kind | Endpoint style | Native web search | Vision |
@@ -206,7 +216,7 @@ Safety boundaries:
 - Background commands (`background: true`) have **no timeout** and keep running between turns, which is the right choice for renders, large builds, and servers. `shell_status` returns new output, status, and exit code; use `waitSeconds` (up to 120) to wait for completion. `shell_stop` terminates the process tree. Jobs are scoped to the chat's workspace, live in memory until the server exits, and are stopped when Windclaw shuts down.
 - Shell commands are **not** path-confined like the file tools. A command can access anything your user account can access, including paths outside the workspace. Only enable shell for workspaces and prompts you trust.
 - **Workspace elevation** works in both surfaces: when the agent needs a folder outside its workspace (a file path, or a shell command naming one) it asks instead of failing — inline Approve/Deny cards in the web chat, `/approve`//`/deny` from the QQ owner. Approval grants the closest directory for the rest of that session; denying fails the operation. The web card shows the exact path before you decide, and the shell scan is heuristic.
-- Browser tools are removed when **Allow browser automation** is off or the server runs with `--read-only`. They drive a Chromium browser found on the machine (Edge by default on Windows) over its DevTools Protocol — no runtime dependency. The window is visible by default (**Settings → Agent** can run it headless), all chats share it, and its profile lives in the Windclaw folder so sign-ins persist between runs. The agent can use any site you are signed in to and submit forms with trusted input events, so treat browser tools with the same trust as shell. Set `WINDCLAW_BROWSER_PATH` to a browser executable to override discovery, and `WINDCLAW_BROWSER_ARGS` to append launch flags — for example `--no-sandbox --disable-gpu` where Chromium's sandbox cannot run.
+- Browser tools are removed when **Allow browser automation** is off or the server runs with `--read-only`. They drive a Chromium browser found on the machine (Edge by default on Windows) over its DevTools Protocol — no runtime dependency. The window is visible by default (**Settings → Agent** can run it headless), all chats share it, and its profile lives in the Windclaw folder so sign-ins persist between runs. The agent can use any site you are signed in to and submit forms with trusted input events, so treat browser tools with the same trust as shell. **Settings → Agent → Browser executable** points the agent at a specific Chrome, Edge, Brave, or Chromium binary without changing your system default browser; `WINDCLAW_BROWSER_PATH` is the environment-variable equivalent when no path is saved. `WINDCLAW_BROWSER_ARGS` appends launch flags — for example `--no-sandbox --disable-gpu` where Chromium's sandbox cannot run.
 - **Android / Termux:** the core app runs natively under Termux's Node (`pkg install nodejs`; keep the workspace in Termux home, not on shared storage). For the browser tools, install a Chromium build such as `chromium` from the tur repository, turn on **Run browser headless**, and start Windclaw with `WINDCLAW_BROWSER_ARGS="--no-sandbox --disable-gpu"` — Android kernels do not provide the namespaces Chromium's sandbox needs, so headless alone is not enough. Firefox does not work (the tools speak Chromium's DevTools Protocol). This combination is expected to work but is not part of the test matrix; inside a `proot-distro` the same variables apply to a Debian chromium.
 - The server binds to `127.0.0.1` by default. Binding to `0.0.0.0` prints a warning — the server has no authentication, so only expose it on networks you trust.
 - Responses include a restrictive Content Security Policy and JSON content-type checks on API writes.
@@ -308,7 +318,7 @@ For manual UI testing without an API key, run the mock provider and point a prov
 node tests/fixtures/mock-provider.ts --port 4599
 ```
 
-Then configure a Custom OpenAI-compatible provider with base URL `http://127.0.0.1:4599/v1`, any key, and models `mock-chat`, `mock-vision`, or `deepseek-flash`. Prompts containing `hello` return markdown without tools; `write` streams a file's content into the tool card as it is generated; `browser` makes the agent open a local test page with the browser tools; `ask` makes the agent ask you a clarifying question mid-turn; `search` exercises the fallback search tool; `shell` runs a sample terminal command; `slow` streams a long response for testing Stop. The `deepseek-flash` model also emits reasoning and rejects follow-up tool requests that do not replay it, so it can test both thought panels and multi-step tool loops.
+Then configure a Custom OpenAI-compatible provider with base URL `http://127.0.0.1:4599/v1`, any key, and models `mock-chat`, `mock-vision`, or `deepseek-flash`. Prompts containing `hello` return markdown without tools; `write` streams a file's content into the tool card as it is generated; `browser` makes the agent open a local test page with the browser tools; `ask` makes the agent ask you a clarifying question mid-turn; `search` exercises the fallback search tool; `shell` runs a sample terminal command; `sleep` runs a shell command that takes a few seconds; `rename` asks the agent to rename the conversation; `slow` streams a long response for testing Stop. Sending a message containing `steer-ui` while a turn is running exercises steering. The `deepseek-flash` model also emits reasoning and rejects follow-up tool requests that do not replay it, so it can test both thought panels and multi-step tool loops.
 
 ## Limitations
 

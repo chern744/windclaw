@@ -24,12 +24,19 @@ export interface ToolDeps {
   allowShell: boolean;
   allowBrowser: boolean;
   browserHeadless: boolean;
+  /** Chromium executable chosen in Settings; empty means auto-detect. */
+  browserPath?: string;
   shellTimeoutSeconds: number;
   supportsImages: boolean;
   search: SearchConfig;
   media: MediaStore;
   /** Additional directories a session was granted access to (QQ elevation). */
   extraRoots?: string[];
+  /**
+   * Rename the current conversation. The host applies its own title cleanup
+   * and returns the title that was actually stored.
+   */
+  renameSession?: (title: string) => string;
 }
 
 const SHELL_MAX_TIMEOUT_SECONDS = 3600;
@@ -1008,7 +1015,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       async run(args, context) {
         const href = assertHttpUrl(stringArg(args, "url")).href;
         const newTab = booleanArg(args, "newTab", false);
-        const { overview, snapshot, loadError } = await withBrowser(deps.browserHeadless, (browser) =>
+        const { overview, snapshot, loadError } = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) =>
           browser.navigate(href, context.signal, newTab),
         );
         const sections = [
@@ -1046,7 +1053,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         [],
       ),
       async run(args) {
-        const snapshot = await withBrowser(deps.browserHeadless, (browser) =>
+        const snapshot = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) =>
           browser.snapshot(snapshotMaxChars(numberArg(args, "maxChars", 12_000, 1_000, 60_000))),
         );
         return {
@@ -1068,7 +1075,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       async run(args) {
         const ref = numberArg(args, "ref", 0, 1, 1_000_000);
         if (!ref) throw new Error("Provide the [n] ref of an element from browser_snapshot.");
-        const message = await withBrowser(deps.browserHeadless, (browser) => browser.click(ref));
+        const message = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) => browser.click(ref));
         return { content: message, summary: `clicked [${ref}]` };
       },
     });
@@ -1090,7 +1097,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         const text = stringArg(args, "text");
         if (text.length > 20_000) throw new Error("Text is longer than 20,000 characters.");
         const submit = booleanArg(args, "submit", false);
-        const message = await withBrowser(deps.browserHeadless, (browser) =>
+        const message = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) =>
           browser.type(ref, text, submit),
         );
         return { content: message, summary: `typed into [${ref}]${submit ? " + Enter" : ""}` };
@@ -1108,7 +1115,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       ),
       async run(args) {
         const key = stringArg(args, "key");
-        const message = await withBrowser(deps.browserHeadless, (browser) => browser.key(key));
+        const message = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) => browser.key(key));
         return { content: message, summary: `key ${key}` };
       },
     });
@@ -1124,7 +1131,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       ),
       async run(args) {
         const fullPage = booleanArg(args, "fullPage", false);
-        const { buffer, mime } = await withBrowser(deps.browserHeadless, (browser) =>
+        const { buffer, mime } = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) =>
           browser.screenshot(fullPage),
         );
         if (buffer.length > MAX_IMAGE_BYTES) {
@@ -1156,7 +1163,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       async run(args) {
         const expression = stringArg(args, "expression");
         if (expression.length > 20_000) throw new Error("Expression is longer than 20,000 characters.");
-        const result = await withBrowser(deps.browserHeadless, (browser) => browser.evaluate(expression));
+        const result = await withBrowser(deps.browserHeadless, deps.browserPath, (browser) => browser.evaluate(expression));
         return {
           content: truncate(result || "(no output)", MAX_TOOL_CHARS),
           summary: "evaluated in page",
@@ -1283,6 +1290,33 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       },
     });
 
+  const renameSession = deps.renameSession;
+  if (renameSession) {
+    tools.push({
+      ...spec(
+        "rename_session",
+        "Rename the current conversation to a short, descriptive title. The user sees the title in their conversation list, so make it specific to the topic (a few words, at most 52 characters).",
+        {
+          title: {
+            type: "string",
+            description: "The new conversation title, at most 52 characters.",
+          },
+        },
+        ["title"],
+      ),
+      async run(args) {
+        const title = stringArg(args, "title").trim();
+        if (!title) throw new Error("The title must not be empty.");
+        const applied = renameSession(title);
+        if (!applied) throw new Error("This conversation could not be renamed.");
+        return {
+          content: `Conversation renamed to "${applied}".`,
+          summary: applied,
+        };
+      },
+    });
+  }
+
   return tools;
 }
 
@@ -1356,6 +1390,10 @@ export function summarizeToolInput(name: string, args: unknown): string {
     case "ask_user": {
       const question = typeof record.question === "string" ? record.question.replace(/\s+/g, " ").trim() : "";
       return question ? `ask ${question.length > 80 ? `${question.slice(0, 79)}…` : question}` : "ask user";
+    }
+    case "rename_session": {
+      const title = typeof record.title === "string" ? record.title.replace(/\s+/g, " ").trim() : "";
+      return title ? `rename “${title}”` : "rename chat";
     }
     default:
       return name;

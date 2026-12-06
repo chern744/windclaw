@@ -65,6 +65,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
     allowShell: false,
     allowBrowser: false,
     browserHeadless: true,
+    browserPath: "  custom/chrome.exe  ",
     shellTimeoutSeconds: 99_999,
     systemPromptExtra: "  Be terse.  ",
     workspace: "  relative/project  ",
@@ -101,6 +102,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
   assert.equal(config.allowShell, false);
   assert.equal(config.allowBrowser, false);
   assert.equal(config.browserHeadless, true);
+  assert.equal(config.browserPath, path.resolve("custom/chrome.exe"));
   assert.equal(config.shellTimeoutSeconds, 3600);
   assert.equal(config.systemPromptExtra, "Be terse.");
   assert.equal(config.workspace, path.resolve("relative/project"));
@@ -209,6 +211,7 @@ test("saveConfig and loadConfig round-trip, and env providers fill an empty conf
           allowShell: false,
           allowBrowser: false,
           browserHeadless: true,
+          browserPath: path.join(home, "chrome.exe"),
           shellTimeoutSeconds: 1200,
           workspace: home,
         }),
@@ -224,6 +227,7 @@ test("saveConfig and loadConfig round-trip, and env providers fill an empty conf
       assert.equal(loaded.allowShell, false);
       assert.equal(loaded.allowBrowser, false);
       assert.equal(loaded.browserHeadless, true);
+      assert.equal(loaded.browserPath, path.resolve(home, "chrome.exe"));
       assert.equal(loaded.shellTimeoutSeconds, 1200);
       assert.equal(loaded.workspace, path.resolve(home));
 

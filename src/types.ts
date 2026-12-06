@@ -47,6 +47,8 @@ export interface AppConfig {
   allowShell: boolean;
   allowBrowser: boolean;
   browserHeadless: boolean;
+  /** Chromium executable the browser tools should drive; empty means auto-detect. */
+  browserPath?: string;
   shellTimeoutSeconds: number;
   systemPromptExtra?: string;
   /** Replaces the default "You are Windclaw…" identity line when set. */

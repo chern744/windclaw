@@ -75,6 +75,7 @@ export type AgentEvent =
     }
   | { type: "tool_output"; callId: string; name: string; chunk: string }
   | { type: "tool_message"; message: ChatMessage }
+  | { type: "user"; message: ChatMessage }
   | { type: "error"; message: string };
 
 export interface RunAgentOptions {
@@ -92,6 +93,17 @@ export interface RunAgentOptions {
   extraRoots?: string[];
   /** User approval hook for access outside the workspace (QQ or web). */
   onElevation?: (request: { path: string; action: string; callId?: string }) => Promise<boolean>;
+  /** Rename the current conversation; returns the title that was stored. */
+  renameSession?: (title: string) => string;
+  /**
+   * Take user messages typed while this run is active. The agent calls this at
+   * step boundaries — never in the middle of a provider request or between an
+   * assistant tool call and its result — so the messages join the next
+   * request in a valid position. Returns and clears whatever is waiting.
+   */
+  takeSteering?: () => ChatMessage[];
+  /** Compact the history now instead of starting a model turn. */
+  compactOnly?: boolean;
 }
 
 export interface RunAgentResult {
@@ -217,6 +229,11 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
       "- File writes are disabled for this run. You can read and search, but do not claim to have changed files.",
     );
   }
+  if (toolNames.includes("rename_session")) {
+    lines.push(
+      "- Use rename_session to give the conversation a short, descriptive title once you understand its topic, or when the topic clearly changes.",
+    );
+  }
   if (toolNames.length > 0) {
     lines.push("", `Available tools: ${toolNames.join(", ")}.`);
   }
@@ -268,11 +285,13 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     allowShell: config.allowShell !== false && !options.readOnly,
     allowBrowser: config.allowBrowser !== false && !options.readOnly,
     browserHeadless: config.browserHeadless === true,
+    browserPath: config.browserPath,
     shellTimeoutSeconds: config.shellTimeoutSeconds,
     supportsImages: supportsVision,
     search: config.search,
     media: options.media,
     extraRoots: options.extraRoots,
+    renameSession: options.renameSession,
   });
   if (nativeSearch) tools = tools.filter((tool) => tool.name !== "web_search");
   const specs = toolSpecs(tools);
@@ -307,6 +326,26 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
 
   let windowHint = contextWindowFor(provider, model);
   let overflowRetries = 0;
+
+  /**
+   * Move queued steering messages into the conversation at a step boundary.
+   * They land after any completed tool results, so the next provider request
+   * keeps tool calls paired. Returns true when at least one was appended.
+   */
+  const flushSteering = (): boolean => {
+    const incoming = options.takeSteering?.() ?? [];
+    if (incoming.length === 0) return false;
+    for (const message of incoming) {
+      session.messages.push(message);
+      emit({ type: "user", message });
+    }
+    try {
+      options.sessions.save(session);
+    } catch {
+      // The messages still reach the next request even if the disk is down.
+    }
+    return true;
+  };
 
   const emitCompacted = (outcome: CompactOutcome): void => {
     emit({
@@ -362,10 +401,25 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     }
   };
 
+  if (options.compactOnly) {
+    try {
+      const outcome = await compact(true);
+      if (outcome) emitCompacted(outcome);
+      else emit({ type: "notice", message: "Nothing to compact yet." });
+      return { usage: totalUsage, stopped: false };
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) {
+        return { usage: totalUsage, stopped: true };
+      }
+      return { usage: totalUsage, stopped: false, error: errorMessage(error) };
+    }
+  }
+
   for (let step = 0; ; step += 1) {
     if (signal.aborted) {
       return { usage: totalUsage, stopped: true };
     }
+    flushSteering();
 
     try {
       const proactive = await compact(false);
@@ -561,6 +615,9 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
       (part): part is Extract<MessagePart, { type: "tool_call" }> => part.type === "tool_call",
     );
     if (calls.length === 0) {
+      // A message typed while this step was streaming keeps the turn alive:
+      // the next provider request carries it instead of ending the run.
+      if (flushSteering()) continue;
       return { usage: totalUsage, stopped: false };
     }
 

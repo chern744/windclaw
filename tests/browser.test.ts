@@ -198,6 +198,12 @@ test("assertHttpUrl accepts http and https only", () => {
   assert.throws(() => assertHttpUrl("not a url"), /Invalid URL/);
 });
 
+test("findBrowserExecutable prefers an explicit browser path", () => {
+  // process.execPath stands in for a user-configured Chromium: an explicit
+  // path must win over the discovered Edge/Chrome installs.
+  assert.equal(findBrowserExecutable(process.execPath), process.execPath);
+});
+
 test("parseBrowserArgs splits WINDCLAW_BROWSER_ARGS with quoting", () => {
   assert.deepEqual(parseBrowserArgs(undefined), []);
   assert.deepEqual(parseBrowserArgs(""), []);

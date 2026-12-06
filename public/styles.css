@@ -1522,6 +1522,16 @@ button.workspace:focus-visible {
   color: var(--muted);
 }
 
+.tool-body pre.tool-input {
+  color: var(--muted);
+}
+
+.tool-body pre.tool-input + pre.tool-stream {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
 .tool-images {
   display: flex;
   flex-wrap: wrap;
@@ -1889,6 +1899,27 @@ button.workspace:focus-visible {
 
 .context-usage.danger .context-label {
   color: var(--danger);
+}
+
+.compact-btn {
+  flex: none;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  padding: 2px 7px;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 540;
+}
+
+.compact-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--bg-deep);
+}
+
+.compact-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .composer-meta #composer-status {

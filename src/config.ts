@@ -63,6 +63,7 @@ export interface ConfigSummary {
   allowShell: boolean;
   allowBrowser: boolean;
   browserHeadless: boolean;
+  browserPath?: string;
   shellTimeoutSeconds: number;
   systemPromptExtra?: string;
   systemIdentity?: string;
@@ -411,6 +412,16 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (systemIdentity) config.systemIdentity = systemIdentity.slice(0, 2_000);
   const workspace = asString(record.workspace).trim();
   if (workspace) config.workspace = path.resolve(workspace);
+  const browserPath = asString(record.browserPath).trim();
+  if (browserPath) {
+    const expanded =
+      browserPath === "~"
+        ? os.homedir()
+        : browserPath.startsWith("~/") || browserPath.startsWith("~\\")
+          ? path.join(os.homedir(), browserPath.slice(2))
+          : browserPath;
+    config.browserPath = path.resolve(expanded);
+  }
 
   const qqbotRecord = asRecord(record.qqbot);
   if (qqbotRecord) {
@@ -540,6 +551,7 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
     browserHeadless: config.browserHeadless === true,
     shellTimeoutSeconds: config.shellTimeoutSeconds ?? 600,
   };
+  if (config.browserPath) summary.browserPath = config.browserPath;
   if (config.defaultProvider) summary.defaultProvider = config.defaultProvider;
   if (config.defaultModel) summary.defaultModel = config.defaultModel;
   if (config.search.baseUrl) summary.search.baseUrl = config.search.baseUrl;

@@ -285,6 +285,7 @@ function prettyToolName(name) {
     browser_screenshot: "Screenshot",
     browser_evaluate: "Evaluate",
     ask_user: "Ask user",
+    rename_session: "Rename chat",
   };
   if (labels[name]) return labels[name];
   const text = String(name || "tool").replace(/_/g, " ");
@@ -301,6 +302,7 @@ function toolIcon(name) {
   if (name === "shell") return ICONS.terminal;
   if (name.startsWith("browser_")) return ICONS.compass;
   if (name === "ask_user") return ICONS.ask;
+  if (name === "rename_session") return ICONS.pencil;
   return ICONS.wrench;
 }
 
@@ -316,6 +318,10 @@ function toolTitle(name, args) {
   if (name === "ask_user") {
     const question = typeof record.question === "string" ? record.question.replace(/\s+/g, " ").trim() : "";
     return question ? `ask ${truncate(question, 80)}` : "ask user";
+  }
+  if (name === "rename_session") {
+    const title = typeof record.title === "string" ? record.title.replace(/\s+/g, " ").trim() : "";
+    return title ? `rename “${truncate(title, 80)}”` : "rename chat";
   }
   if (name === "ls") return `ls ${filePath || "."}`;
   if (name === "grep") return typeof record.pattern === "string" ? `grep ${record.pattern}` : "grep";
@@ -491,6 +497,7 @@ function cacheDom() {
   dom.stopBtn = $("stop-btn");
   dom.composerStatus = $("composer-status");
   dom.contextUsage = $("context-usage");
+  dom.compactBtn = $("compact-btn");
   dom.settingsLayer = $("settings-layer");
   dom.settingsPath = $("settings-path");
   dom.settingsClose = $("settings-close");
@@ -516,6 +523,7 @@ function cacheDom() {
   dom.allowShell = $("allow-shell");
   dom.allowBrowser = $("allow-browser");
   dom.browserHeadless = $("browser-headless");
+  dom.browserPath = $("browser-path");
   dom.qqbotEnabled = $("qqbot-enabled");
   dom.qqbotAppId = $("qqbot-app-id");
   dom.qqbotAppSecret = $("qqbot-app-secret");
@@ -574,6 +582,7 @@ function applyBootstrap(data) {
     allowShell: data.allowShell !== false,
     allowBrowser: data.allowBrowser !== false,
     browserHeadless: data.browserHeadless === true,
+    browserPath: typeof data.browserPath === "string" ? data.browserPath : "",
     qqbot: data.qqbot ?? null,
     shellTimeoutSeconds: typeof data.shellTimeoutSeconds === "number" ? data.shellTimeoutSeconds : 600,
     systemPromptExtra: data.systemPromptExtra,
@@ -592,6 +601,7 @@ function applyConfigSummary(summary) {
     allowShell: summary.allowShell !== false,
     allowBrowser: summary.allowBrowser !== false,
     browserHeadless: summary.browserHeadless === true,
+    browserPath: typeof summary.browserPath === "string" ? summary.browserPath : "",
     qqbot: summary.qqbot ?? null,
     shellTimeoutSeconds:
       typeof summary.shellTimeoutSeconds === "number" ? summary.shellTimeoutSeconds : 600,
@@ -802,12 +812,25 @@ function updateSendState() {
   const hasText = dom.input.value.trim().length > 0;
   const ready = state.attachments.some((item) => item.status === "ready");
   const uploading = state.attachments.some((item) => item.status !== "ready");
-  dom.sendBtn.disabled = state.fatal || state.busy || uploading || (!hasText && !ready);
+  // Sending stays available while a turn runs: the message is handed to the
+  // agent as steering for its next request. Stop remains its own button.
+  dom.sendBtn.disabled = state.fatal || uploading || (!hasText && !ready);
+  // Compacting is a user action on an idle conversation, so it shares the
+  // same turn guard as sending.
+  if (dom.compactBtn) {
+    dom.compactBtn.classList.toggle("hidden", !state.sessionId);
+    dom.compactBtn.disabled = !state.sessionId || state.busy || state.fatal;
+    dom.compactBtn.title = state.busy
+      ? "Wait for the current response to finish."
+      : "Summarize older messages now";
+  }
 }
 
 function updateComposerStatus() {
   if (state.busy) {
-    dom.composerStatus.textContent = state.stopRequested ? "Stopping…" : "Working…";
+    dom.composerStatus.textContent = state.stopRequested
+      ? "Stopping…"
+      : "Working… (send again to steer)";
     return;
   }
   if (state.attachments.some((item) => item.status !== "ready")) {
@@ -819,7 +842,7 @@ function updateComposerStatus() {
 
 function setBusy(value) {
   state.busy = value;
-  dom.sendBtn.classList.toggle("hidden", value);
+  // Keep the send button visible while busy: it steers the running turn.
   dom.stopBtn.classList.toggle("hidden", !value);
   updateAttachState();
   updateSendState();
@@ -1701,6 +1724,7 @@ function buildSettingsDraft() {
     allowShell: config?.allowShell !== false,
     allowBrowser: config?.allowBrowser !== false,
     browserHeadless: config?.browserHeadless === true,
+    browserPath: config?.browserPath || "",
     shellTimeoutSeconds: config?.shellTimeoutSeconds || 600,
     systemPromptExtra: config?.systemPromptExtra || "",
     systemIdentity: config?.systemIdentity || "",
@@ -1973,6 +1997,7 @@ function renderAgentSettings() {
   dom.allowBrowser.checked = draft.allowBrowser;
   dom.allowBrowser.disabled = Boolean(state.boot?.readOnly);
   dom.browserHeadless.checked = draft.browserHeadless;
+  dom.browserPath.value = draft.browserPath;
   dom.qqbotEnabled.checked = draft.qqbot.enabled;
   dom.qqbotAppId.value = draft.qqbot.appId;
   dom.qqbotAppSecret.value = draft.qqbot.appSecret;
@@ -2435,6 +2460,9 @@ function handleSettingsInput(event) {
   } else if (target.id === "browser-headless") {
     draft.browserHeadless = target.checked;
     markSettingsDirty();
+  } else if (target.id === "browser-path") {
+    draft.browserPath = target.value;
+    markSettingsDirty();
   } else if (target.id === "qqbot-enabled") {
     draft.qqbot.enabled = target.checked;
     markSettingsDirty();
@@ -2664,6 +2692,7 @@ async function saveSettings() {
         allowShell: draft.allowShell,
         allowBrowser: draft.allowBrowser,
         browserHeadless: draft.browserHeadless,
+        browserPath: draft.browserPath.trim(),
         qqbot: {
           appId: draft.qqbot.appId.trim(),
           enabled: draft.qqbot.enabled,
@@ -2777,6 +2806,7 @@ function buildUserMessage(text, images = [], options = {}) {
   }
   message.append(bubble);
   if (options.messageId) {
+    message.dataset.messageId = options.messageId;
     const actions = el("div", "msg-actions");
     const button = el("button", "msg-revert");
     button.type = "button";
@@ -2905,8 +2935,63 @@ function buildSearchCard(query, results) {
   return wrap;
 }
 
-function toolBodyHtml(result) {
-  if (!result) return '<p class="tool-pending-note">Running…</p>';
+// The input the agent sent for a tool call, in the same shape the tool card
+// shows once the call finishes. Rendering it as soon as the call is previewed
+// means the dropdown already contains the shell command (or file path, search
+// query, …) while the tool is still running.
+function toolInputText(name, args) {
+  const record = args && typeof args === "object" ? args : {};
+  if (name === "shell") {
+    const command = typeof record.command === "string" ? record.command : "";
+    if (!command) return "";
+    const lines = [`$ ${command}`];
+    const cwd = typeof record.cwd === "string" ? record.cwd.trim() : "";
+    if (cwd && cwd !== ".") lines.push(`# in ${cwd}`);
+    if (record.background === true) lines.push("# background job");
+    return lines.join("\n");
+  }
+  if (name === "write") {
+    const content = typeof record.content === "string" ? record.content : "";
+    if (content) return content;
+    const file = typeof record.path === "string" ? record.path.trim() : "";
+    return file ? `# ${file}` : "";
+  }
+  if (name === "edit") {
+    const file = typeof record.path === "string" ? record.path.trim() : "";
+    const oldText = typeof record.oldString === "string" ? record.oldString : "";
+    const newText = typeof record.newString === "string" ? record.newString : "";
+    const lines = file ? [`# ${file}`] : [];
+    const preview = (text, prefix) => {
+      const rows = text.split("\n");
+      for (const line of rows.slice(0, 12)) lines.push(`${prefix} ${line}`);
+      if (rows.length > 12) lines.push(`${prefix} …`);
+    };
+    if (oldText) preview(oldText, "-");
+    if (newText) preview(newText, "+");
+    return lines.join("\n");
+  }
+  // Other tools: show their structured arguments as sent.
+  if (Object.keys(record).length === 0) return "";
+  try {
+    return JSON.stringify(record, null, 2);
+  } catch {
+    return "";
+  }
+}
+
+function toolInputHtml(name, args) {
+  const text = toolInputText(name, args);
+  return text ? `<pre class="tool-input">${escapeHtml(text)}</pre>` : "";
+}
+
+function toolBodyHtml(name, args, result) {
+  if (!result) {
+    return toolInputHtml(name, args) || '<p class="tool-pending-note">Running…</p>';
+  }
+  return toolResultHtml(result);
+}
+
+function toolResultHtml(result) {
   const display = typeof result.display === "string" ? result.display : "";
   const content = display || (typeof result.content === "string" ? result.content : "");
   let html = "";
@@ -2966,7 +3051,7 @@ function buildToolCard(options) {
   card.append(head);
 
   const body = el("div", "tool-body hidden");
-  body.innerHTML = toolBodyHtml(result);
+  body.innerHTML = toolBodyHtml(name, args, result);
   card.append(body);
 
   const shouldOpen = open === true || (open !== false && result?.isError === true);
@@ -2984,7 +3069,7 @@ function updateToolCard(card, result) {
   const summary = qs(".tool-summary", card);
   if (summary) summary.textContent = result?.summary || (result?.isError ? "Failed" : "Done");
   const body = qs(".tool-body", card);
-  if (body) body.innerHTML = toolBodyHtml(result);
+  if (body) body.innerHTML = toolResultHtml(result);
   if (result?.isError) openToolCard(card);
 }
 
@@ -3244,10 +3329,20 @@ function renderSessionMessages(session) {
 /* ---------- live streaming ---------- */
 
 function renderUserLive(text, images, messageId) {
+  // A steered message is rendered optimistically and then echoed back when the
+  // running turn picks it up; keep a single bubble for the same id.
+  if (messageId && hasUserMessage(messageId)) return;
   dom.messages.append(buildUserMessage(text, images, { messageId }));
   updateChatView();
   state.autoScroll = true;
   maybeScroll(true);
+}
+
+function hasUserMessage(messageId) {
+  if (!messageId) return false;
+  const escaped =
+    typeof CSS !== "undefined" && CSS.escape ? CSS.escape(messageId) : messageId;
+  return Boolean(dom.messages.querySelector(`[data-message-id="${escaped}"]`));
 }
 
 function createAssistantStep(placeholder) {
@@ -3479,6 +3574,27 @@ function handleAssistantEvent(message) {
   maybeScroll();
 }
 
+// A user message delivered mid-turn (typed while the agent was working). The
+// sender already painted its bubble optimistically; other viewers get it here.
+function handleUserEvent(message) {
+  if (!message || typeof message !== "object" || !state.live) return;
+  const id = typeof message.id === "string" ? message.id : "";
+  if (id && hasUserMessage(id)) return;
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  const text = parts
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n\n");
+  const images = parts
+    .filter((part) => part.type === "image" && typeof part.mediaId === "string")
+    .map((part) => ({ mediaId: part.mediaId, name: part.name }));
+  if (!text.trim() && images.length === 0) return;
+  dom.messages.append(buildUserMessage(text, images, { messageId: id }));
+  updateChatView();
+  state.autoScroll = true;
+  maybeScroll(true);
+}
+
 function handleUsageEvent(stepId, usage) {
   if (!state.live || !usage || typeof usage !== "object") return;
   const current = state.live.usageByStep.get(stepId) ?? {};
@@ -3529,30 +3645,41 @@ function handleToolArgsEvent(data) {
     step.content.append(card);
     step.hadContent = true;
     live.hadContent = true;
-    entry = { card, step, name };
+    entry = { card, step, name, args };
     live.argCards.set(key, entry);
   }
   if (!entry.name && name) entry.name = name;
+  entry.args = args;
 
   const target = qs(".tool-target", entry.card);
   if (target) target.textContent = truncate(toolTitle(entry.name, args), 90);
 
-  const content = typeof args.content === "string" ? args.content : "";
-  if (entry.name === "write" && content) {
-    const body = qs(".tool-body", entry.card);
-    if (body) {
+  const body = qs(".tool-body", entry.card);
+  if (body) {
+    const content = typeof args.content === "string" ? args.content : "";
+    if (entry.name === "write" && content) {
       let pre = qs("pre.tool-stream", body);
       if (!pre) {
-        body.innerHTML = "";
-        pre = el("pre", "tool-stream");
-        body.append(pre);
+        // The preview may already show the file path; reuse that block so the
+        // card does not flash a second body when content starts arriving.
+        const inputPre = qs("pre.tool-input", body);
+        if (inputPre) {
+          inputPre.className = "tool-stream";
+          pre = inputPre;
+        } else {
+          body.innerHTML = "";
+          pre = el("pre", "tool-stream");
+          body.append(pre);
+        }
         openToolCard(entry.card);
         const summary = qs(".tool-summary", entry.card);
         if (summary) summary.textContent = "Writing…";
       }
       if (pre.textContent !== content) pre.textContent = content;
-      maybeScroll();
+    } else {
+      body.innerHTML = toolBodyHtml(entry.name, args, null);
     }
+    maybeScroll();
   }
 }
 
@@ -3589,11 +3716,17 @@ function handleToolStartEvent(callId, name, args, title) {
   if (target) target.textContent = truncate(title || toolTitle(name, args), 90);
   const summary = qs(".tool-summary", card);
   if (summary) summary.textContent = "Running…";
+  // Replace streamed preview arguments with the final ones. write keeps the
+  // file body it streamed, and ask_user renders its own prompt below.
+  if (name !== "write" && name !== "ask_user") {
+    const body = qs(".tool-body", card);
+    if (body) body.innerHTML = toolBodyHtml(name, args, null);
+  }
   if (card.parentElement !== step.content) step.content.append(card);
   if (name === "ask_user") renderAskPrompt(card, callId, args);
   step.hadContent = true;
   state.live.hadContent = true;
-  state.live.toolCards.set(callId, { card, step });
+  state.live.toolCards.set(callId, { card, step, name, args });
   maybeScroll();
 }
 
@@ -3760,7 +3893,21 @@ function handleToolOutputEvent(data) {
   if (!body) return;
   let pre = qs("pre.tool-stream", body);
   if (!pre) {
+    // Keep the tool input (the shell command, …) visible above the live output.
+    const inputPre = qs("pre.tool-input", body);
+    const inputText = inputPre
+      ? ""
+      : entry
+        ? toolInputText(entry.name, entry.args)
+        : "";
     body.innerHTML = "";
+    if (inputPre) {
+      body.append(inputPre);
+    } else if (inputText) {
+      const input = el("pre", "tool-input");
+      input.textContent = inputText;
+      body.append(input);
+    }
     pre = el("pre", "tool-stream");
     body.append(pre);
     // Reveal the card so the user can watch output arrive in real time.
@@ -4055,6 +4202,8 @@ function handleSseEvent(event, rawData, remote = false) {
     }
   } else if (event === "assistant") {
     handleAssistantEvent(data.message);
+  } else if (event === "user") {
+    handleUserEvent(data.message);
   } else if (event === "tool_args") {
     handleToolArgsEvent(data);
   } else if (event === "elevation") {
@@ -4199,8 +4348,62 @@ function stopStream() {
   }
 }
 
+function clearComposerAfterSend() {
+  dom.input.value = "";
+  state.attachments = [];
+  renderAttachments();
+  resizeInput();
+  updateSendState();
+  updateComposerStatus();
+}
+
+// A message sent while the conversation is responding. The server hands it to
+// the running agent, which appends it before its next provider request. The
+// bubble shows here immediately; the agent's `user` echo is deduplicated.
+async function steerRunningTurn(body, text, sentImages, messageId) {
+  if (!state.sessionId) {
+    toast("The response is still starting; try again in a moment.", "warn");
+    return;
+  }
+  let response;
+  try {
+    response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await responseFailure(response));
+  } catch (error) {
+    toast(`Could not send the message: ${error.message}`, "error", 7000);
+    return;
+  }
+  const type = response.headers.get("content-type") || "";
+  if (!type.includes("application/json")) {
+    // The turn ended between this page seeing "busy" and the server handling
+    // the request, so it became a normal turn. Paint the bubble and let the
+    // session broadcast carry the progress; this stream is redundant.
+    renderUserLive(text, sentImages, messageId);
+    clearComposerAfterSend();
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Body already closed.
+    }
+    return;
+  }
+  const ack = await response.json().catch(() => null);
+  if (!ack?.queued) {
+    toast("Could not add the message to the running response.", "error", 7000);
+    return;
+  }
+  renderUserLive(text, sentImages, messageId);
+  clearComposerAfterSend();
+  maybeScroll(true);
+  dom.input.focus();
+}
+
 async function sendMessage() {
-  if (state.busy || state.fatal) return;
+  if (state.fatal) return;
   const text = dom.input.value.trim();
   const ready = state.attachments.filter((item) => item.status === "ready" && item.mediaId);
   if (state.attachments.some((item) => item.status !== "ready")) {
@@ -4245,6 +4448,11 @@ async function sendMessage() {
   else {
     body.workspace = state.pendingWorkspace || state.boot?.workspace || "";
     if (state.pendingAgentSettings) body.agentSettings = state.pendingAgentSettings;
+  }
+
+  if (state.busy) {
+    await steerRunningTurn(body, text, sentImages, clientMessageId);
+    return;
   }
 
   const controller = new AbortController();
@@ -4313,6 +4521,85 @@ async function sendMessage() {
     updateComposerStatus();
     maybeScroll(true);
     dom.input.focus();
+  }
+}
+
+// Summarize the older messages on demand, while no turn is running. The
+// server streams the same compaction events a turn uses, so the card and its
+// final divider render exactly like an automatic compaction.
+async function compactSessionNow() {
+  if (state.busy || state.fatal) return;
+  if (!state.sessionId) {
+    toast("Send a message before compacting the conversation.", "warn");
+    return;
+  }
+  const provider = currentProvider();
+  if (!provider) {
+    toast("Choose a provider in Settings first.", "warn");
+    openSettings();
+    return;
+  }
+  if (!state.model) {
+    toast("Choose a model in the message box first.", "warn");
+    openModelMenu();
+    return;
+  }
+
+  const controller = new AbortController();
+  state.controller = controller;
+  state.turnSessionId = state.sessionId;
+  state.stopRequested = false;
+  state.live = null;
+  setBusy(true);
+
+  let response;
+  try {
+    response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        compact: true,
+        sessionId: state.sessionId,
+        providerId: provider.id,
+        model: state.model,
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(await responseFailure(response));
+  } catch (error) {
+    state.controller = null;
+    setBusy(false);
+    if (state.stopRequested || isAbortError(error)) {
+      toast("Compaction stopped.", "warn", 2500);
+    } else {
+      toast(`Could not compact the conversation: ${error.message}`, "error", 7000);
+    }
+    state.stopRequested = false;
+    updateComposerStatus();
+    return;
+  }
+
+  startLive();
+  try {
+    for await (const message of readSseBody(response)) {
+      handleSseEvent(message.event, message.data);
+    }
+  } catch (error) {
+    const message = error?.message ?? String(error);
+    if (state.live && state.turnSessionId === state.sessionId) {
+      if (state.stopRequested || isAbortError(error)) state.live.stopped = true;
+      else noteError(message, { toastIt: true });
+    }
+  } finally {
+    if (state.live && state.turnSessionId === state.sessionId) {
+      if (state.stopRequested) state.live.stopped = true;
+      finalizeLive();
+    }
+    state.controller = null;
+    state.stopRequested = false;
+    setBusy(state.runningSessions.has(state.sessionId || "\u0000"));
+    updateComposerStatus();
+    maybeScroll(true);
   }
 }
 
@@ -4432,7 +4719,7 @@ function handleComposerKeydown(event) {
   }
   if (event.isComposing) return;
   event.preventDefault();
-  if (!dom.sendBtn.disabled && !state.busy) {
+  if (!dom.sendBtn.disabled) {
     sendMessage().catch((error) => toast(`Could not send the message: ${error.message}`, "error"));
   }
 }
@@ -4515,6 +4802,11 @@ function bindEvents() {
     }
   });
   dom.stopBtn.addEventListener("click", stopStream);
+  dom.compactBtn.addEventListener("click", () => {
+    compactSessionNow().catch((error) =>
+      toast(`Could not compact the conversation: ${error.message}`, "error", 7000),
+    );
+  });
 
   dom.brand.addEventListener("click", (event) => {
     event.preventDefault();

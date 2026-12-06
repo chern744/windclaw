@@ -308,6 +308,15 @@ const server = http.createServer((req, res) => {
         );
         return;
       }
+      if (text.includes("steer-ui")) {
+        await streamText(
+          res,
+          "Steered! I picked up the message you sent while I was working.",
+          12,
+          thinking("A message arrived mid-turn; the user wants me to follow it. "),
+        );
+        return;
+      }
       if (messages.some((message) => message.role === "tool")) {
         await streamText(
           res,
@@ -323,6 +332,31 @@ const server = http.createServer((req, res) => {
           `${"This is a deliberately slow response so the stop button can be tested. ".repeat(40)}`,
           120,
           thinking("The user wants a slow response so they can test stopping it. "),
+        );
+        return;
+      }
+      if (/\bsleep\b/i.test(text)) {
+        // A slow-but-streaming tool call: the card should show the command
+        // while the process is still running.
+        await streamToolCall(
+          res,
+          "shell",
+          {
+            command: `"${process.execPath}" -e "setTimeout(() => console.log('slept'), 4000)"`,
+            timeoutSeconds: 20,
+          },
+          thinking("I should run a command that takes a few seconds. "),
+          40,
+        );
+        return;
+      }
+      if (/\brename\b/i.test(text)) {
+        await streamToolCall(
+          res,
+          "rename_session",
+          { title: "Mock renamed chat" },
+          thinking("The user wants this conversation renamed. "),
+          40,
         );
         return;
       }
