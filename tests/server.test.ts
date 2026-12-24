@@ -986,6 +986,36 @@ test("server integration", async (t) => {
       assert.equal(cleared.status, 200);
       assert.equal(cleared.body.config.qqbot.hasSecret, false);
       assert.equal(cleared.body.config.qqbot.enabled, false);
+
+      // Voice transcription provider/model round-trip and survive a save that
+      // omits them.
+      const transcribe = await api<{
+        config: { qqbot: { transcribeProvider?: string; transcribeModel?: string } };
+      }>(base, "/api/settings", {
+        method: "POST",
+        body: {
+          qqbot: {
+            appId: "123456789",
+            owner: "owner-openid",
+            enabled: false,
+            transcribeProvider: " openrouter ",
+            transcribeModel: " openai/whisper-large-v3 ",
+          },
+        },
+      });
+      assert.equal(transcribe.status, 200);
+      assert.equal(transcribe.body.config.qqbot.transcribeProvider, "openrouter");
+      assert.equal(transcribe.body.config.qqbot.transcribeModel, "openai/whisper-large-v3");
+      const keepTranscribe = await api<{
+        config: { qqbot: { transcribeProvider?: string; transcribeModel?: string; hasSecret: boolean } };
+      }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", owner: "owner-openid", enabled: false } },
+      });
+      assert.equal(keepTranscribe.status, 200);
+      assert.equal(keepTranscribe.body.config.qqbot.transcribeProvider, "openrouter");
+      assert.equal(keepTranscribe.body.config.qqbot.transcribeModel, "openai/whisper-large-v3");
+      assert.equal(keepTranscribe.body.config.qqbot.hasSecret, false);
     });
 
     await t.test("fs list serves the in-web folder picker", async () => {
@@ -1118,6 +1148,63 @@ test("server integration", async (t) => {
         body: { approved: true },
       });
       assert.equal(repeat.status, 404);
+    });
+
+    await t.test("permission modes decide outside-workspace access without a card", async () => {
+      const target = path.resolve(workspace, "..", "outside-elev", "x.txt");
+
+      // Always deny: the tool fails before running and no card is shown.
+      const deniedMode = await api<{ ok: boolean }>(base, "/api/settings", {
+        method: "POST",
+        body: { permissionMode: "deny" },
+      });
+      assert.equal(deniedMode.status, 200);
+      fs.rmSync(target, { force: true });
+      const denied = await chat(base, {
+        text: "write outside the workspace",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(denied.status, 200);
+      assert.equal(eventsOf(denied.events, "elevation").length, 0);
+      const deniedEnd = eventsOf(denied.events, "tool_end")[0] as { isError?: boolean; content?: string };
+      assert.equal(deniedEnd?.isError, true);
+      assert.match(String(deniedEnd?.content), /denied/i);
+      assert.equal(fs.existsSync(target), false);
+
+      // Always allow: the tool proceeds without asking.
+      await api(base, "/api/settings", { method: "POST", body: { permissionMode: "allow" } });
+      const allowed = await chat(base, {
+        text: "write outside the workspace",
+        providerId: "mock",
+        model: "mock-chat",
+      });
+      assert.equal(allowed.status, 200);
+      assert.equal(eventsOf(allowed.events, "elevation").length, 0);
+      const allowedEnd = eventsOf(allowed.events, "tool_end")[0] as { isError?: boolean };
+      assert.equal(allowedEnd?.isError, false);
+      assert.equal(fs.readFileSync(target, "utf8"), "granted write\n");
+
+      // A per-chat override wins over the global mode.
+      fs.rmSync(target, { force: true });
+      const overridden = await chat(base, {
+        text: "write outside the workspace",
+        providerId: "mock",
+        model: "mock-chat",
+        agentSettings: { permissionMode: "deny" },
+      });
+      assert.equal(overridden.status, 200);
+      const overriddenMeta = eventsOf(overridden.events, "session")[0] as {
+        agentSettings?: { permissionMode?: string };
+      };
+      assert.equal(overriddenMeta.agentSettings?.permissionMode, "deny");
+      assert.equal(eventsOf(overridden.events, "elevation").length, 0);
+      const overriddenEnd = eventsOf(overridden.events, "tool_end")[0] as { isError?: boolean };
+      assert.equal(overriddenEnd?.isError, true);
+      assert.equal(fs.existsSync(target), false);
+
+      // Restore the default so later tests keep the interactive behavior.
+      await api(base, "/api/settings", { method: "POST", body: { permissionMode: "ask" } });
     });
 
     await t.test("a custom agent identity replaces the system prompt's first line", async () => {

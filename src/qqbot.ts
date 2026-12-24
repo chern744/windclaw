@@ -11,14 +11,20 @@
  * `1 << 25` (GROUP_AND_C2C_EVENT) subscribes group + C2C messages.
  *
  * Every QQ chat maps to one agent session in the normal session store, so the
- * session history provides the context the gateway does not. Sessions keep
- * the default workspace; anything outside it goes through an owner-gated
- * elevation request (/approve, /deny).
+ * session history provides the context the gateway does not. Group messages
+ * that do not @-mention the bot — delivered as GROUP_MESSAGE_CREATE when the
+ * bot may read the whole group — are buffered per chat (text, forwarded
+ * records, images, files) and handed to the agent as a `[History messages]`
+ * block on the next @-message. Sessions keep the default workspace; anything
+ * outside it goes through an owner-gated elevation request (/approve, /deny).
+ *
+ * QQ's own emoji arrive as `<faceType=…,ext="base64">` text; `renderFaces`
+ * decodes them to their `[description]` form before the agent sees them.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { randomId, sleep, truncate } from "./util.ts";
-import { windclawHome } from "./config.ts";
+import { resolveApiKey, resolveBaseUrl, windclawHome } from "./config.ts";
 import { runAgent, type AgentEvent } from "./agent.ts";
 import { MediaStore, SessionStore, titleFromText } from "./storage.ts";
 import { answerAsk } from "./asks.ts";
@@ -29,7 +35,14 @@ import {
   requestElevation,
   resolveElevation,
 } from "./elevations.ts";
-import type { AppConfig, ChatMessage, ImagePart, MessagePart, StoredSession } from "./types.ts";
+import type {
+  AppConfig,
+  ChatMessage,
+  ImagePart,
+  MessagePart,
+  ProviderConfig,
+  StoredSession,
+} from "./types.ts";
 
 function tokenUrl(): string {
   return process.env.QQ_TOKEN_URL?.trim() || "https://api.bot.qq.com/app/getAppAccessToken";
@@ -42,14 +55,19 @@ const INTENT_GROUP_AND_C2C = 1 << 25;
 const MAX_REPLY_CHARS = 450;
 const REPLY_SPACING_MS = 400;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS = 6;
 
 /* ---------- pure helpers (exported for tests) ---------- */
 
-/** Strip the leading @-mention from group message content. */
+/**
+ * Strip the *leading* @-mention (the bot's own) from group message content.
+ * Mentions further inside the text are left alone: they belong to other
+ * members and `renderMentions` turns them into readable labels.
+ */
 export function stripMention(content: string, botName = ""): string {
   let text = content ?? "";
   // Official payloads may carry "<@!bot>" style markers or a plain "@Name".
-  text = text.replace(/<@!?[^>]{1,64}>\s*/g, "");
+  text = text.replace(/^\s*<@!?[^>]{1,64}>\s*/, "");
   if (botName) {
     const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     text = text.replace(new RegExp(`^\\s*@${escaped}\\s*`), "");
@@ -59,11 +77,128 @@ export function stripMention(content: string, botName = ""): string {
   return text.trim();
 }
 
+const FACE_MARKUP = /<faceType=[^>]{0,400}>/g;
+const ATTACHMENT_MARKUP = /<attachmentType=[^>]{0,400}>/g;
+
+/** The `[description]` text hidden in a markup's base64 `{"text":…}` blob. */
+function markupText(raw: string | undefined): string {
+  if (!raw) return "";
+  let value = "";
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { text?: unknown };
+    if (typeof decoded.text === "string") value = decoded.text;
+  } catch {
+    // Not the usual base64 JSON; no text.
+  }
+  return Array.from(value.replace(/[[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim())
+    .slice(0, 32)
+    .join("");
+}
+
 /**
- * Whether a group message actually @-mentions this bot. Full-mode payloads
- * list mentioned users in `mentions`, flagging the bot with `is_you`; content
- * markers alone are unreliable because a quote also carries the quoted
- * author's `<@openid>` mention.
+ * Turn QQ's inline markup into its `[description]` form. QQ sends its own
+ * emoji (PNG faces, 超级表情) as `<faceType=4,faceId="",ext="base64">` text
+ * where `ext` is base64 JSON `{"text":"[诶嘿]"}`; attachments carry a similar
+ * `<attachmentType=…,description="base64">`. The raw markup — a base64 blob
+ * costing context and reading like garbage — is not something the agent should
+ * see: a face becomes `[诶嘿]` / `[捂脸]`, or `[emoji]` (`[emoji #264]`) when
+ * it has no text at all, and an attachment description becomes `[图片]`.
+ */
+export function renderFaces(text: string): string {
+  const source = text ?? "";
+  if (!source.includes("<faceType=") && !source.includes("<attachmentType=")) return source;
+  const rendered = source
+    .replace(FACE_MARKUP, (markup) => {
+      const faceId = /faceId="?([^",]*)"?/.exec(markup)?.[1] ?? "";
+      const name = markupText(/ext="([^"]*)"/.exec(markup)?.[1]);
+      if (name) return `[${name}]`;
+      return faceId && faceId !== "0" ? `[emoji #${faceId.slice(0, 16)}]` : "[emoji]";
+    })
+    .replace(ATTACHMENT_MARKUP, (markup) => {
+      const name = markupText(/description="([^"]*)"/.exec(markup)?.[1]);
+      return name ? `[${name}]` : "";
+    });
+  return rendered.replace(/[ \t]+\n/g, "\n").trim();
+}
+
+/**
+ * How many emoji markups the text carries, and whether anything besides markup
+ * is in it. QQ sends every emoji twice — the markup plus the rendered picture
+ * as an image attachment — so an emoji-only message keeps no image parts: the
+ * agent gets the `[description]` and not the picture.
+ */
+export function faceMarkupInfo(text: string): { faces: number; other: boolean } {
+  const source = text ?? "";
+  const faces = (source.match(FACE_MARKUP) ?? []).length;
+  const rest = source.replace(FACE_MARKUP, "").replace(ATTACHMENT_MARKUP, "").trim();
+  return { faces, other: rest.length > 0 };
+}
+
+/** One entry of QQ's `mentions` array. */
+export interface QqMention {
+  openid: string;
+  /** QQ nickname of the mentioned member, when the payload carries one. */
+  name: string;
+  /** True when this is the bot itself. */
+  isYou: boolean;
+}
+
+/** Read the `mentions` array of a full-mode group payload. */
+export function readMentions(d: Record<string, unknown>): QqMention[] {
+  const found: QqMention[] = [];
+  const walk = (raw: unknown, depth: number): void => {
+    if (!Array.isArray(raw) || depth > 2) return;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const openid = String(record.member_openid ?? record.user_openid ?? record.id ?? "").trim();
+      if (!openid) continue;
+      if (found.some((existing) => existing.openid === openid)) continue;
+      found.push({
+        openid,
+        name: String(record.member_nickname ?? record.username ?? record.nickname ?? "").trim(),
+        isYou: record.is_you === true,
+      });
+    }
+  };
+  walk(d.mentions, 0);
+  return found;
+}
+
+/**
+ * Replace `<@openid>` / `<@!id>` markers with labels the agent can read:
+ * the bot becomes `@you`, a known member `@user N (name)`. An openid never
+ * reaches the model, and an unknown marker becomes `@someone` rather than
+ * leaking one.
+ */
+export function renderMentions(
+  text: string,
+  mentions: QqMention[],
+  aliasFor: (openid: string) => string = () => "",
+): string {
+  const source = text ?? "";
+  if (!/<@!?[^>]{1,64}>/.test(source)) return source;
+  const rendered = source.replace(/<@!?([^>]{1,64})>\s*/g, (_match, rawToken: string) => {
+    const token = rawToken.trim();
+    const mention = mentions.find((item) => item.openid === token);
+    if (!mention) return "@someone ";
+    if (mention.isYou) return "@you ";
+    const alias = aliasFor(mention.openid);
+    const name = Array.from(mention.name.replace(/[[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim())
+      .slice(0, 64)
+      .join("");
+    const label = alias || "someone";
+    return name ? `@${label} (${name}) ` : `@${label} `;
+  });
+  return rendered.replace(/[ \t]+\n/g, "\n").trim();
+}
+
+/**
+ * Whether a full-mode group message (`GROUP_MESSAGE_CREATE`) @-mentions this
+ * bot. Those payloads list mentioned users in `mentions`, flagging the bot
+ * with `is_you`; content markers alone are unreliable because a quote also
+ * carries the quoted author's `<@openid>` mention. `GROUP_AT_MESSAGE_CREATE`
+ * does not need this check: the platform only sends that event for @-messages.
  */
 export function botAddressed(d: Record<string, unknown>): boolean {
   if (Array.isArray(d.mentions)) {
@@ -516,19 +651,40 @@ interface QqAttachment {
   contentType: string;
   url: string;
   filename: string;
+  /** Size in bytes, when QQ reports one. */
+  size?: number;
+  /** Voice messages: QQ's own WAV conversion of the clip. */
+  voiceWavUrl?: string;
+  /** Voice messages: QQ's built-in speech-to-text result, when it has one. */
+  asrText?: string;
 }
 
 /** An unmentioned group message kept as context for the next @mention. */
 interface HistoryEntry {
   sender: string;
   name: string;
+  /** Raw text: `<@openid>` markers are rendered when the history is sent. */
   text: string;
   at: number;
   images: QqAttachment[];
+  /** Non-image attachments (files, voice, video) riding on the message. */
+  files: QqAttachment[];
+  /** Members this message @-mentioned. */
+  mentions: QqMention[];
 }
 
 const HISTORY_LIMIT = 40;
 const HISTORY_MAX_CHARS = 6_000;
+/** Cap on buffered history images loaded into one turn. */
+const MAX_HISTORY_IMAGES = 6;
+/** Folder inside the workspace that downloaded QQ files land in. */
+const QQ_FILE_DIR = "qq-files";
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_FILES_PER_TURN = 6;
+/** Cap on the transcript quoted into a turn note. */
+const MAX_TRANSCRIPT_CHARS = 4_000;
+/** Whisper model used when the transcription provider is OpenAI-compatible. */
+const TRANSCRIBE_DEFAULT_MODEL = "whisper-1";
 
 interface ChatInfo {
   key: string;
@@ -539,11 +695,17 @@ interface ChatInfo {
   senderName: string;
   /** Image attachments carried by the message itself. */
   attachments: QqAttachment[];
+  /** Non-image attachments (files, voice, video) on the message itself. */
+  files: QqAttachment[];
+  /** Members this message @-mentioned (the bot included). */
+  mentions: QqMention[];
   /** The message being quoted/replied to, if QQ supplies an id. */
   quotedMessageId?: string;
   /** Quoted content QQ embeds in `msg_elements` (type 102/103). */
   quotedText?: string;
   quotedImages: QqAttachment[];
+  /** Non-image attachments inside the quoted elements. */
+  quotedFiles: QqAttachment[];
 }
 
 interface QqBotHooks {
@@ -710,31 +872,45 @@ export async function handleDispatch(current: QqBotState, t: string, d: Record<s
     return;
   }
   const rawContent = String(d.content ?? "");
-  const stripped = stripMention(rawContent, "Windclaw");
-  const addressed = botAddressed(d);
+  // GROUP_AT_MESSAGE_CREATE exists only for group messages that @-mention the
+  // bot, so the event itself is the mention signal — real payloads frequently
+  // omit `mentions` and ship `content` without the marker. GROUP_MESSAGE_CREATE
+  // (full-message mode) carries every group message, so the mention has to be
+  // read from `mentions[].is_you` or a content marker.
+  const mentions = readMentions(d);
+  const addressed = t === "GROUP_AT_MESSAGE_CREATE" ? true : botAddressed(d);
   const quote = extractQuote(d);
-  const ownImages = extractImageAttachments(d.attachments);
-  for (const embedded of extractEmbeddedImages(d.msg_elements)) {
-    if (
-      ownImages.length < 6 &&
-      !ownImages.some((existing) => existing.url === embedded.url) &&
-      !quote.images.some((existing) => existing.url === embedded.url)
-    ) {
-      ownImages.push(embedded);
-    }
-  }
+  // Only the bot's own leading mention is stripped. A mention of another
+  // member stays in the text and is rendered to `@user N (name)` when the turn
+  // is built, so the agent can tell who is being addressed.
+  const stripped = addressed ? stripMention(rawContent, "Windclaw") : rawContent.trim();
+  // Forwarded chat records (聊天记录) and rich messages keep their text in
+  // `msg_elements`, not `content`; fold it in so the agent can read it.
+  const text = composeMessageText(stripped, d);
+  const own = extractAttachments(d);
+  const quotedUrls = new Set([...quote.images, ...quote.files].map((item) => item.url));
+  const ownImages = stripEmojiImages(
+    text,
+    own.images.filter((image) => !quotedUrls.has(image.url)),
+  );
+  const quotedImages = stripEmojiImages(quote.text, quote.images);
+  const ownFiles = own.files.filter((file) => !quotedUrls.has(file.url));
   const key = chatKeyFor(isGroup ? "group" : "c2c", chatId);
-  // Group bots answer only when addressed. Unmentioned messages are not
+  // Group bots answer only when addressed. Unmentioned messages are never
   // dropped: they become the history attached to the next @mention.
-  if (isGroup && t === "GROUP_MESSAGE_CREATE" && !addressed) {
+  if (isGroup && !addressed) {
     const buffered = recordHistory(current, key, {
       sender,
       name: senderName,
-      text: stripped,
+      text,
       at: Date.now(),
       images: ownImages,
+      files: ownFiles,
+      mentions,
     });
-    current.log(`history +1 (${buffered} buffered)`);
+    current.log(
+      `history +1 (${buffered} buffered) sender=${senderName || "(no name)"} text=${text.length}ch mentions=${mentions.length} images=${ownImages.length} files=${ownFiles.length}`,
+    );
     return;
   }
   const chat: ChatInfo = {
@@ -744,33 +920,49 @@ export async function handleDispatch(current: QqBotState, t: string, d: Record<s
     sender,
     senderName,
     attachments: ownImages,
+    files: ownFiles,
+    mentions,
     quotedMessageId:
       String((d.message_reference as { message_id?: unknown } | undefined)?.message_id ?? "") ||
       quote.referenceId ||
       undefined,
     quotedText: quote.text || undefined,
-    quotedImages: quote.images,
+    quotedImages,
+    quotedFiles: quote.files,
   };
   current.log(
-    `message ${t}: addressed=${addressed} sender=${chat.senderName || "(no name)"}(${chat.sender}) images=${chat.attachments.length} quoteText=${quote.text.length}ch quoteImages=${quote.images.length} reference=${chat.quotedMessageId ?? "none"}`,
+    `message ${t}: addressed=${addressed} mentions=${mentions.length} sender=${chat.senderName || "(no name)"}(${chat.sender}) text=${text.length}ch images=${chat.attachments.length} files=${chat.files.length} quoteText=${quote.text.length}ch quoteImages=${quotedImages.length} reference=${chat.quotedMessageId ?? "none"}`,
   );
-  await handleMessage(current, chat, stripped);
+  await handleMessage(current, chat, text);
 }
 
 /**
  * Extract quoted content. QQ does not send `message_reference`; a quote is a
- * `msg_elements` entry of `message_type` 103 (引用消息) or 102 (聊天记录), or the
- * whole message when its top-level `message_type` is 103. Elements nest, so
- * walk them recursively; any attachments there are quoted images. The quoted
- * message's id, when present, lives in `message_scene.ext` as `ref_msg_idx=…`.
+ * `msg_elements` entry of `message_type` 103 (引用消息), or the whole message
+ * when its top-level `message_type` is 103. Elements nest, so walk them
+ * recursively (a forwarded chat record inside the quote comes along);
+ * attachments there are quoted images or files. A 102 element that is not
+ * inside a quote is a forwarded record the sender sent, so it belongs to the
+ * message body — `extractMessageText` reads it. The quoted message's id, when
+ * present, lives in `message_scene.ext` as `ref_msg_idx=…`.
  */
 export function extractQuote(d: Record<string, unknown>): {
   text: string;
   images: QqAttachment[];
+  files: QqAttachment[];
   referenceId?: string;
 } {
   const images: QqAttachment[] = [];
+  const files: QqAttachment[] = [];
   const blocks: string[] = [];
+  const collect = (attachments: QqAttachment[]): void => {
+    for (const attachment of attachments) {
+      const bucket = isImage(attachment) ? images : files;
+      if (bucket.length < MAX_ATTACHMENTS && !bucket.some((existing) => existing.url === attachment.url)) {
+        bucket.push(attachment);
+      }
+    }
+  };
   const walk = (raw: unknown, inside: boolean, depth: number): void => {
     if (!Array.isArray(raw) || depth > 6) return;
     for (const item of raw) {
@@ -778,18 +970,16 @@ export function extractQuote(d: Record<string, unknown>): {
       const element = item as Record<string, unknown>;
       const type = Number(element.message_type ?? 0);
       // Plain top-level elements mirror `content`; only quoted ones add text.
-      const quoted = inside || type === 102 || type === 103;
+      const quoted = inside || type === 103;
       if (quoted) {
         const text = typeof element.content === "string" ? element.content.trim() : "";
         if (text) blocks.push(text);
-        for (const attachment of readImageAttachments(element.attachments)) {
-          if (!images.some((existing) => existing.url === attachment.url)) images.push(attachment);
-        }
+        collect(readAttachments(element.attachments));
       }
       walk(element.msg_elements, quoted, depth + 1);
     }
   };
-  walk(d.msg_elements, Number(d.message_type) === 102 || Number(d.message_type) === 103, 0);
+  walk(d.msg_elements, Number(d.message_type) === 103, 0);
 
   let referenceId = "";
   const scene = d.message_scene as { ext?: unknown } | undefined;
@@ -798,12 +988,79 @@ export function extractQuote(d: Record<string, unknown>): {
     const match = /^ref_msg_idx=(.+)$/.exec(String(line).trim());
     if (match) referenceId = match[1]!.trim();
   }
-  return { text: blocks.join("\n").trim(), images: images.slice(0, 6), referenceId: referenceId || undefined };
+  return {
+    text: blocks.join("\n").trim(),
+    images: images.slice(0, MAX_ATTACHMENTS),
+    files: files.slice(0, MAX_ATTACHMENTS),
+    referenceId: referenceId || undefined,
+  };
 }
 
-/** Image attachments on a QQ message (capped like the web UI's six). */
-function extractImageAttachments(raw: unknown): QqAttachment[] {
-  return readImageAttachments(raw).slice(0, 6);
+/**
+ * The message's own text for messages that carry it in `msg_elements`
+ * instead of `content`: forwarded chat records (聊天记录, message_type 102) and
+ * rich elements. A quoted element (103) is someone else's message, so it is
+ * left to the quote path rather than mixed into this text.
+ */
+export function extractMessageText(d: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const add = (value: unknown): void => {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (text && !parts.includes(text)) parts.push(text);
+  };
+  const walk = (raw: unknown, quoted: boolean, depth: number): void => {
+    if (!Array.isArray(raw) || depth > 6) return;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const element = item as Record<string, unknown>;
+      const isQuote = quoted || Number(element.message_type ?? 0) === 103;
+      if (!isQuote) add(element.content);
+      walk(element.msg_elements, isQuote, depth + 1);
+    }
+  };
+  walk(d.msg_elements, Number(d.message_type) === 103, 0);
+  return parts.join("\n").trim();
+}
+
+/** `content` plus whatever text hides in the rich elements, without repeats. */
+export function composeMessageText(content: string, d: Record<string, unknown>): string {
+  const own = content.trim();
+  const embedded = extractMessageText(d);
+  if (!embedded) return own;
+  if (!own) return embedded;
+  if (embedded.includes(own)) return embedded;
+  if (own.includes(embedded)) return own;
+  return `${own}\n${embedded}`;
+}
+
+/** Attachments on one QQ message, split into images and everything else. */
+interface QqAttachments {
+  images: QqAttachment[];
+  files: QqAttachment[];
+}
+
+/** Every attachment on a message: its own list plus those in `msg_elements`. */
+export function extractAttachments(d: Record<string, unknown>): QqAttachments {
+  const result: QqAttachments = { images: [], files: [] };
+  const push = (attachments: QqAttachment[]): void => {
+    for (const attachment of attachments) {
+      const bucket = isImage(attachment) ? result.images : result.files;
+      if (bucket.length >= MAX_ATTACHMENTS) continue;
+      if (!bucket.some((existing) => existing.url === attachment.url)) bucket.push(attachment);
+    }
+  };
+  push(readAttachments(d.attachments));
+  const walk = (raw: unknown, depth: number): void => {
+    if (!Array.isArray(raw) || depth > 6) return;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const element = item as Record<string, unknown>;
+      push(readAttachments(element.attachments));
+      walk(element.msg_elements, depth + 1);
+    }
+  };
+  walk(d.msg_elements, 0);
+  return result;
 }
 
 /** Images embedded anywhere in `msg_elements` (plain rich messages included). */
@@ -814,8 +1071,9 @@ export function extractEmbeddedImages(raw: unknown): QqAttachment[] {
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
       const element = item as Record<string, unknown>;
-      for (const attachment of readImageAttachments(element.attachments)) {
-        if (found.length < 6 && !found.some((existing) => existing.url === attachment.url)) {
+      for (const attachment of readAttachments(element.attachments)) {
+        if (!isImage(attachment)) continue;
+        if (found.length < MAX_ATTACHMENTS && !found.some((existing) => existing.url === attachment.url)) {
           found.push(attachment);
         }
       }
@@ -826,32 +1084,68 @@ export function extractEmbeddedImages(raw: unknown): QqAttachment[] {
   return found;
 }
 
-function readImageAttachments(raw: unknown): QqAttachment[] {
+function isImage(attachment: QqAttachment): boolean {
+  return attachment.contentType.startsWith("image/");
+}
+
+/** Whether an attachment is a voice message (QQ labels them `voice`). */
+export function isVoiceAttachment(attachment: { contentType: string }): boolean {
+  const type = attachment.contentType.toLowerCase();
+  return type === "voice" || type.startsWith("voice/") || type.startsWith("audio/");
+}
+
+/** Read a QQ attachment list of any kind (images, files, voice, video). */
+function readAttachments(raw: unknown): QqAttachment[] {
   if (!Array.isArray(raw)) return [];
   const found: QqAttachment[] = [];
   for (const item of raw) {
-    if (found.length >= 6) break;
+    if (found.length >= MAX_ATTACHMENTS) break;
     const record = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
     if (!record) continue;
     // Top-level attachments use `contentType`; msg_elements use `content_type`.
-    const contentType = String(record.content_type ?? record.contentType ?? "").toLowerCase();
+    const contentType = String(record.content_type ?? record.contentType ?? "").toLowerCase().trim();
     const url = typeof record.url === "string" ? record.url.trim() : "";
-    if (!url || !contentType.startsWith("image/")) continue;
-    found.push({
+    if (!url || !contentType) continue;
+    const name = typeof record.filename === "string" ? record.filename.trim().slice(0, 120) : "";
+    const attachment: QqAttachment = {
       contentType,
       url,
-      filename: typeof record.filename === "string" ? record.filename.slice(0, 120) : "image",
-    });
+      filename: name || (contentType.startsWith("image/") ? "image" : "file"),
+    };
+    const size = Number(record.size);
+    if (Number.isFinite(size) && size > 0) attachment.size = Math.round(size);
+    // Voice messages: QQ converts the silky clip to WAV and may already carry
+    // Tencent's own ASR text (`asr_refer_text`), so no API call is needed.
+    const wav = typeof record.voice_wav_url === "string" ? record.voice_wav_url.trim() : "";
+    if (wav) attachment.voiceWavUrl = wav.startsWith("//") ? `https:${wav}` : wav;
+    const asr = typeof record.asr_refer_text === "string" ? record.asr_refer_text.trim() : "";
+    if (asr) attachment.asrText = asr.slice(0, MAX_TRANSCRIPT_CHARS);
+    found.push(attachment);
   }
   return found;
 }
 
 /* ---------- group history + quote attribution ---------- */
 
+/**
+ * QQ delivers an emoji's rendered picture as an attachment next to its markup.
+ * A message that is nothing but emoji therefore keeps no image parts: the
+ * decoded `[description]` is what the agent should see. A mixed message (other
+ * text or a real picture alongside) is left untouched so no genuine image is
+ * dropped by mistake.
+ */
+function stripEmojiImages(text: string, images: QqAttachment[]): QqAttachment[] {
+  if (images.length === 0) return images;
+  const info = faceMarkupInfo(text);
+  if (info.faces === 0 || info.other) return images;
+  if (images.length > info.faces) return images;
+  return [];
+}
+
 /** Keep the last unmentioned messages, bounded by count and total length. */
 function recordHistory(current: QqBotState, key: string, entry: HistoryEntry): number {
   const list = current.history.get(key) ?? [];
-  if (!entry.text && entry.images.length === 0) return list.length;
+  if (!entry.text && entry.images.length === 0 && entry.files.length === 0) return list.length;
   list.push(entry);
   while (list.length > HISTORY_LIMIT) list.shift();
   let chars = list.reduce((total, item) => total + item.text.length, 0);
@@ -860,10 +1154,18 @@ function recordHistory(current: QqBotState, key: string, entry: HistoryEntry): n
   return list.length;
 }
 
-function historyLine(entry: HistoryEntry, alias: string): string {
+function historyLine(
+  entry: HistoryEntry,
+  alias: string,
+  render: (text: string, mentions: QqMention[]) => string,
+): string {
   const sender = senderLabel(alias, entry.name);
-  const body = entry.text || (entry.images.length > 0 ? "(image)" : "");
-  return `${sender ? `${sender} ` : ""}${truncate(body, 800)}`;
+  const markers = [
+    ...entry.images.map(() => "(image)"),
+    ...entry.files.map((file) => `(file: ${file.filename})`),
+  ];
+  const body = [truncate(render(entry.text, entry.mentions), 800), ...markers].filter(Boolean).join(" ");
+  return `${sender ? `${sender} ` : ""}${body}`;
 }
 
 /**
@@ -945,17 +1247,18 @@ function matchKey(text: string): string {
 
 
 /**
- * Download an image attachment. The gateway hands out signed CDN links that
- * work bare; retry once with the bot token in case the link requires it.
+ * Download a QQ attachment (image or file). The gateway hands out signed CDN
+ * links that work bare; retry once with the bot token in case the link
+ * requires it.
  */
-async function downloadQqImage(
+async function downloadQqAttachment(
   tokenManager: QqTokenManager,
   url: string,
 ): Promise<{ buffer: Buffer; mime: string }> {
   const fetchOnce = async (withAuth: boolean) => {
     const headers: Record<string, string> = {};
     if (withAuth) headers.Authorization = `QQBot ${await tokenManager.getToken()}`;
-    return fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+    return fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   };
   let response = await fetchOnce(false);
   if (response.status === 401 || response.status === 403) {
@@ -966,6 +1269,156 @@ async function downloadQqImage(
   }
   const mime = (response.headers.get("content-type") ?? "image/png").split(";")[0]!.trim();
   return { buffer: Buffer.from(await response.arrayBuffer()), mime };
+}
+
+/**
+ * A QQ file name reduced to one safe base name: no directory parts, no path
+ * characters, no Windows device names. The agent reads these files back, so a
+ * hostile `../../x` or `CON` must not escape or break the workspace.
+ */
+export function safeFileName(name: string, fallback = "file"): string {
+  const base = (name ?? "").split(/[\\/]/).pop() ?? "";
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/[. ]+$/, "")
+    .trim();
+  const usable = cleaned.slice(0, 80) || fallback;
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(usable) ? `_${usable}` : usable;
+}
+
+/**
+ * Save a downloaded QQ file under `<workspace>/qq-files/`, never overwriting:
+ * a name clash gets `-1`, `-2`, … Returns the workspace-relative path the
+ * agent can hand to its file tools.
+ */
+export function saveWorkspaceFile(workspace: string, name: string, buffer: Buffer): string {
+  const dir = path.join(workspace, QQ_FILE_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  const safe = safeFileName(name);
+  const ext = path.extname(safe);
+  const stem = safe.slice(0, safe.length - ext.length);
+  let target = path.join(dir, safe);
+  for (let index = 1; fs.existsSync(target) && index < 1_000; index += 1) {
+    target = path.join(dir, `${stem}-${index}${ext}`);
+  }
+  fs.writeFileSync(target, buffer);
+  return path.relative(workspace, target).replace(/\\/g, "/");
+}
+
+/* ---------- voice transcription ---------- */
+
+interface TranscriptionTarget {
+  provider: ProviderConfig;
+  model: string;
+}
+
+/** Provider/model that transcribes voice; QQ's own ASR text is tried first. */
+function transcriptionTarget(current: QqBotState): TranscriptionTarget {
+  const config = current.config;
+  const wanted = config.qqbot?.transcribeProvider?.trim() ?? "";
+  const provider =
+    (wanted ? config.providers.find((item) => item.id === wanted) : undefined) ??
+    config.providers.find((item) => item.id === config.defaultProvider) ??
+    config.providers[0];
+  if (!provider) throw new Error("no AI provider is configured");
+  if (provider.kind === "anthropic") {
+    throw new Error(
+      `provider ${provider.id} cannot transcribe audio — pick an OpenAI-compatible or Google provider in Settings → QQ bot`,
+    );
+  }
+  const model =
+    config.qqbot?.transcribeModel?.trim() || (provider.kind === "openai" ? TRANSCRIBE_DEFAULT_MODEL : "");
+  if (!model) throw new Error("no transcription model is set (Settings → QQ bot)");
+  return { provider, model };
+}
+
+/**
+ * Speech-to-text through the configured provider: an OpenAI-compatible
+ * `/audio/transcriptions` upload (`whisper-1` by default) or Google's
+ * inline-audio `generateContent`. QQ's own `asr_refer_text` is preferred when
+ * the payload carries one, so this only runs as the fallback.
+ */
+async function transcribeAudio(
+  current: QqBotState,
+  buffer: Buffer,
+  mime: string,
+  filename: string,
+): Promise<string> {
+  const { provider, model } = transcriptionTarget(current);
+  const baseUrl = resolveBaseUrl(provider);
+  const apiKey = resolveApiKey(provider);
+  let text = "";
+  if (provider.kind === "google") {
+    const response = await fetch(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { "x-goog-api-key": apiKey } : {}),
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "Transcribe this voice message verbatim. Reply with the transcript only." },
+              { inline_data: { mime_type: mime || "audio/wav", data: buffer.toString("base64") } },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const body = (await response.json().catch(() => ({}))) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
+      error?: { message?: unknown };
+    };
+    if (!response.ok) {
+      const detail = typeof body.error?.message === "string" ? `: ${body.error.message}` : "";
+      throw new Error(`HTTP ${response.status}${detail}`);
+    }
+    text = (body.candidates?.[0]?.content?.parts ?? [])
+      .map((part) => (typeof part.text === "string" ? part.text : ""))
+      .join(" ")
+      .trim();
+  } else {
+    const form = new FormData();
+    form.append("model", model);
+    form.append("file", new Blob([new Uint8Array(buffer)], { type: mime || "audio/wav" }), filename || "voice.wav");
+    const response = await fetch(`${baseUrl}/audio/transcriptions`, {
+      method: "POST",
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      body: form,
+      signal: AbortSignal.timeout(60_000),
+    });
+    const body = (await response.json().catch(() => ({}))) as {
+      text?: unknown;
+      error?: { message?: unknown };
+    };
+    if (!response.ok) {
+      const detail = typeof body.error?.message === "string" ? `: ${body.error.message}` : "";
+      throw new Error(`HTTP ${response.status}${detail}`);
+    }
+    text = typeof body.text === "string" ? body.text.trim() : "";
+  }
+  if (!text) throw new Error("the transcription came back empty");
+  return text;
+}
+
+/** A voice message's transcript: QQ's built-in ASR text, else our own STT. */
+async function transcribeVoice(
+  current: QqBotState,
+  file: QqAttachment,
+): Promise<{ text: string; by: "qq" | "stt" }> {
+  if (file.asrText) return { text: file.asrText, by: "qq" };
+  const { buffer, mime } = await downloadQqAttachment(current.tokenManager, file.voiceWavUrl ?? file.url);
+  const text = await transcribeAudio(
+    current,
+    buffer,
+    mime.startsWith("audio/") || mime.startsWith("voice/") ? mime : "audio/wav",
+    file.filename,
+  );
+  return { text, by: "stt" };
 }
 
 async function handleMessage(current: QqBotState, chat: ChatInfo, content: string): Promise<void> {
@@ -1056,8 +1509,18 @@ async function handleMessage(current: QqBotState, chat: ChatInfo, content: strin
     }
   }
 
-  // A mention may carry only a quote or an image; those still deserve a turn.
-  if (!text && !chat.quotedText && chat.quotedImages.length === 0 && chat.attachments.length === 0) return;
+  // A mention may carry only a quote, an image, or a file; those still deserve
+  // a turn.
+  if (
+    !text &&
+    !chat.quotedText &&
+    chat.quotedImages.length === 0 &&
+    chat.quotedFiles.length === 0 &&
+    chat.attachments.length === 0 &&
+    chat.files.length === 0
+  ) {
+    return;
+  }
   if (current.busy.has(chat.key)) {
     // Interrupt: stop the running turn's LLM requests and tools, wait for it
     // to unwind, then let this message start a fresh turn. The interrupted
@@ -1107,6 +1570,7 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   }
 
   const session = ensureSession(current, chat);
+  const workspace = session.workspace || config.workspace || process.cwd();
   const grantedRoots = (session.grantedRoots ??= []);
   // Registered before any awaited work so interrupts, /stop, and /approve can
   // reach the live turn from the moment it starts.
@@ -1122,11 +1586,19 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   // Number the people in that history first, so aliases follow who spoke first.
   for (const entry of historyEntries) userAlias(session, entry.sender);
 
-  // Inbound images: the message's own attachments plus any images QQ embedded
-  // in the quoted elements.
+  // Inbound images: the message's own attachments, any images QQ embedded in
+  // the quoted elements, and the images buffered with the history messages.
   const imageParts: ImagePart[] = [];
   const notes: string[] = [];
-  const attachmentsToLoad = [...chat.attachments, ...chat.quotedImages];
+  const attachmentsToLoad: QqAttachment[] = [...chat.attachments, ...chat.quotedImages];
+  // Files (documents, voice, video) cannot ride the image store, so they are
+  // downloaded into the workspace and named by path. Own files first, then
+  // quoted ones, then those buffered with the history messages.
+  const filesSeen: QqAttachment[] = [];
+  for (const file of [...chat.files, ...chat.quotedFiles, ...historyEntries.flatMap((entry) => entry.files)]) {
+    if (filesSeen.some((existing) => existing.url === file.url)) continue;
+    filesSeen.push(file);
+  }
 
   // QQ embeds quoted content in the message itself (msg_elements). The inline
   // copy carries no sender, so find the original in this session's history or
@@ -1166,12 +1638,33 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
         imageParts.push(part);
       }
     }
+    // Files of that earlier message are already in the workspace.
+    for (const file of quotedMessage.qqFiles ?? []) {
+      notes.push(`(file ${file.name} from the quoted message is at ${file.path})`);
+    }
     current.log(`quote resolved from session history: ${chat.quotedMessageId ?? "(text match)"}`);
   }
 
+  // Buffered history images stay visible to the agent: attach the most recent
+  // ones (newest history first, then chronological), up to the per-turn cap.
+  const historyImages: QqAttachment[] = [];
+  for (const entry of [...historyEntries].reverse()) {
+    for (const image of [...entry.images].reverse()) {
+      if (historyImages.length >= MAX_HISTORY_IMAGES) break;
+      if (historyImages.some((existing) => existing.url === image.url)) continue;
+      if (attachmentsToLoad.some((existing) => existing.url === image.url)) continue;
+      historyImages.push(image);
+    }
+    if (historyImages.length >= MAX_HISTORY_IMAGES) break;
+  }
+  attachmentsToLoad.push(...historyImages.reverse());
+
+  const loadedUrls = new Set<string>();
   for (const attachment of attachmentsToLoad) {
+    if (loadedUrls.has(attachment.url)) continue;
+    loadedUrls.add(attachment.url);
     try {
-      const { buffer, mime } = await downloadQqImage(current.tokenManager, attachment.url);
+      const { buffer, mime } = await downloadQqAttachment(current.tokenManager, attachment.url);
       if (buffer.length > MAX_IMAGE_BYTES) {
         notes.push(`(image ${attachment.filename} skipped: larger than 8 MB)`);
         continue;
@@ -1187,33 +1680,86 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
     }
   }
 
-  const quoteBody = quotedText ? truncate(quotedText, 4_000) : "";
+  // Voice messages are transcribed rather than saved: QQ usually ships its own
+  // ASR text (`asr_refer_text`), and the configured provider covers the rest.
+  const savedFiles: Array<{ name: string; path: string }> = [];
+  let filesSaved = 0;
+  for (const file of filesSeen) {
+    if (isVoiceAttachment(file)) {
+      try {
+        const { text: transcript, by } = await transcribeVoice(current, file);
+        notes.push(
+          `(voice ${file.filename} transcribed${by === "qq" ? " by QQ" : ""}: ${truncate(transcript, MAX_TRANSCRIPT_CHARS)})`,
+        );
+      } catch (error) {
+        notes.push(
+          `(voice ${file.filename} could not be transcribed: ${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+      continue;
+    }
+    if (filesSaved >= MAX_FILES_PER_TURN) {
+      notes.push(`(file ${file.filename} not downloaded: more than ${MAX_FILES_PER_TURN} files in one turn)`);
+      continue;
+    }
+    try {
+      const { buffer } = await downloadQqAttachment(current.tokenManager, file.url);
+      if (buffer.length === 0) {
+        notes.push(`(file ${file.filename} was empty)`);
+        continue;
+      }
+      if (buffer.length > MAX_FILE_BYTES) {
+        notes.push(`(file ${file.filename} skipped: larger than 20 MB)`);
+        continue;
+      }
+      const saved = saveWorkspaceFile(workspace, file.filename, buffer);
+      savedFiles.push({ name: file.filename, path: saved });
+      filesSaved += 1;
+      notes.push(`(file ${file.filename} (${file.contentType}) saved to ${saved})`);
+    } catch (error) {
+      notes.push(
+        `(file ${file.filename} could not be downloaded: ${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+  }
+
+  // Number the speakers before the people they merely mentioned, so aliases
+  // follow who spoke first; mentioned members come after them.
   const quotedFrom = senderLabel(userAlias(session, quotedSender), quotedSenderName);
+  const senderTag = senderLabel(userAlias(session, chat.sender), chat.senderName);
+  // `<@openid>` markers become `@you` / `@user N (name)`: the agent can tell
+  // who is being addressed, and no openid is ever sent to the model. QQ face
+  // markup becomes its `[description]` form instead of a base64 blob.
+  const render = (value: string, mentions: QqMention[]): string =>
+    renderFaces(renderMentions(value, mentions, (openid) => userAlias(session, openid)));
+
+  const quoteBody = quotedText ? render(truncate(quotedText, 4_000), chat.mentions) : "";
   const quotedBlock = quoteBody
     ? `[Quoted message]\n${quotedFrom ? `${quotedFrom} ` : ""}${quoteBody}\n[Quoted message ends]\n`
     : "";
   const historyBlock =
     historyEntries.length > 0
       ? `[History messages]\n${historyEntries
-          .map((entry) => historyLine(entry, userAlias(session, entry.sender)))
+          .map((entry) => historyLine(entry, userAlias(session, entry.sender), render))
           .join("\n")}\n[History messages end]\n`
       : "";
   current.log(
-    `turn context: history=${historyEntries.length} quote=${quoteBody ? (quotedSender ? "attributed" : "unattributed") : "none"}`,
+    `turn context: history=${historyEntries.length} historyImages=${historyImages.length} files=${savedFiles.length} quote=${quoteBody ? (quotedSender ? "attributed" : "unattributed") : "none"}`,
   );
 
   // Record the QQ message as the user turn, mirroring the web server, so the
   // session history carries the full conversation for later requests. The
   // sender's alias and QQ name ride along so the agent knows who it is
   // talking to; the openid itself stays in the message metadata.
-  const senderTag = senderLabel(userAlias(session, chat.sender), chat.senderName);
-  const textWithNotes = `${historyBlock}${quotedBlock}${senderTag ? `${senderTag} ` : ""}${text}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`;
+  const messageBody = render(text, chat.mentions);
+  const textWithNotes = `${historyBlock}${quotedBlock}${senderTag ? `${senderTag} ` : ""}${messageBody}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`;
   session.messages.push({
     id: randomId(8),
     role: "user",
     qqMessageId: chat.msgId || undefined,
     qqSender: chat.sender || undefined,
     qqSenderName: chat.senderName || undefined,
+    qqFiles: savedFiles.length > 0 ? savedFiles : undefined,
     parts: [{ type: "text", text: textWithNotes }, ...imageParts],
     createdAt: Date.now(),
   });
@@ -1253,6 +1799,7 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
         allowWrite: a.allowWrite,
         allowShell: a.allowShell,
         allowBrowser: a.allowBrowser,
+        permissionMode: a.permissionMode,
         shellTimeoutSeconds: a.shellTimeoutSeconds,
         systemIdentity: a.systemIdentity ?? config.systemIdentity,
         systemPromptExtra: a.systemPromptExtra ?? config.systemPromptExtra,
@@ -1264,13 +1811,14 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
       config: effectiveConfig,
       provider,
       model,
-      workspace: session.workspace || config.workspace || process.cwd(),
+      workspace,
       readOnly: false,
       sessions: current.sessions,
       media: current.media,
       emit,
       signal: controller.signal,
-      extraRoots: grantedRoots,
+      // "Always deny" also closes roots approved earlier in the session.
+      extraRoots: effectiveConfig.permissionMode === "deny" ? [] : grantedRoots,
       takeSteering: () => current.hooks?.takeSteering?.(session.id) ?? [],
       renameSession: (title) => {
         session.title = titleFromText(title);
@@ -1279,6 +1827,8 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
         return session.title;
       },
       onElevation: async (request) => {
+        if (effectiveConfig.permissionMode === "deny") return false;
+        if (effectiveConfig.permissionMode === "allow") return true;
         const { wait } = requestElevation({
           sessionKey: chat.key,
           path: request.path,

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { normalizePermissionMode } from "./config.ts";
 import { randomId } from "./util.ts";
 import type {
   ChatMessage,
@@ -142,6 +143,7 @@ export function normalizeAgentSettings(raw: {
   allowWrite?: unknown;
   allowShell?: unknown;
   allowBrowser?: unknown;
+  permissionMode?: unknown;
   shellTimeoutSeconds?: unknown;
   systemIdentity?: unknown;
   systemPromptExtra?: unknown;
@@ -154,6 +156,7 @@ export function normalizeAgentSettings(raw: {
     allowWrite: raw.allowWrite !== false,
     allowShell: raw.allowShell !== false,
     allowBrowser: raw.allowBrowser !== false,
+    permissionMode: normalizePermissionMode(raw.permissionMode),
     shellTimeoutSeconds: timeout,
   };
   const identity = typeof raw.systemIdentity === "string" ? raw.systemIdentity.trim() : "";
@@ -221,6 +224,11 @@ export class SessionStore {
       if (!isStoredSession(raw)) return null;
       const session = raw;
       if (!Array.isArray(session.messages)) session.messages = [];
+      // Fill in fields added after the session was written (such as a
+      // permission mode) so the turn logic always sees complete settings.
+      if (session.agentSettings) {
+        session.agentSettings = normalizeAgentSettings(session.agentSettings);
+      }
       return session;
     } catch {
       return null;

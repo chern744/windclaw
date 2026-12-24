@@ -144,6 +144,23 @@
           <p class="disclaimer">Windclaw runs locally. Tools can read and edit files in your workspace.</p>
         </div>
       </main>
+
+      <aside class="requests" id="requests" aria-label="Previous requests">
+        <div class="requests-head">
+          <span class="requests-title">Previous requests</span>
+          <button class="icon-btn" id="close-requests" title="Hide request list" aria-label="Hide request list">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </div>
+        <div class="requests-list" id="requests-list" aria-label="Requests in this conversation"></div>
+        <p class="requests-empty" id="requests-empty">Your requests in this conversation will appear here.</p>
+      </aside>
+
+      <button class="requests-toggle" id="requests-toggle" title="Show request list" aria-label="Show request list">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16" />
+        </svg>
+      </button>
     </div>
 
     <div class="modal-layer hidden" id="workspace-layer">
@@ -198,10 +215,18 @@
               <input type="checkbox" id="chat-allow-browser" />
               <span>Allow browser automation</span>
             </label>
-            <div class="chat-timeout-row">
-              <label for="chat-shell-timeout">Shell timeout (s)</label>
-              <input id="chat-shell-timeout" type="number" min="10" max="3600" step="10" />
-            </div>
+              <div class="field">
+                <label for="chat-permission-mode">Outside-workspace access</label>
+                <select id="chat-permission-mode">
+                  <option value="ask">Ask me</option>
+                  <option value="allow">Always allow</option>
+                  <option value="deny">Always deny</option>
+                </select>
+              </div>
+              <div class="chat-timeout-row">
+                <label for="chat-shell-timeout">Shell timeout (s)</label>
+                <input id="chat-shell-timeout" type="number" min="10" max="3600" step="10" />
+              </div>
             <div class="field">
               <label for="chat-system-identity">Agent identity</label>
               <textarea
@@ -376,6 +401,19 @@
                   unchanged.
                 </p>
               </div>
+              <div class="field">
+                <label for="permission-mode">Outside-workspace access</label>
+                <select id="permission-mode">
+                  <option value="ask">Ask me</option>
+                  <option value="allow">Always allow</option>
+                  <option value="deny">Always deny</option>
+                </select>
+                <p class="hint">
+                  What happens when a file tool or shell command reaches outside the workspace. Ask shows an
+                  approval card (or a QQ owner prompt); the other modes decide without asking. Each chat can
+                  override this.
+                </p>
+              </div>
               <div class="field narrow">
                 <label for="shell-timeout">Shell command timeout (seconds)</label>
                 <input id="shell-timeout" type="number" min="10" max="3600" step="10" />
@@ -441,6 +479,20 @@
                   When empty, each sender's openid is printed in the server console (and the bot hints at it once in
                   private chat) so you can copy it here.
                 </p>
+              </div>
+              <div class="field">
+                <label for="qqbot-transcribe-provider">Voice transcription provider</label>
+                <input id="qqbot-transcribe-provider" type="text" autocomplete="off" spellcheck="false" placeholder="Default provider" />
+                <p class="hint">
+                  Provider ID (Settings → Providers) used to transcribe QQ voice messages when QQ sends no speech
+                  text of its own. Leave empty for the default provider. Anthropic providers cannot transcribe
+                  audio — pick an OpenAI-compatible one (its /audio/transcriptions endpoint) or Google.
+                </p>
+              </div>
+              <div class="field">
+                <label for="qqbot-transcribe-model">Voice transcription model</label>
+                <input id="qqbot-transcribe-model" type="text" autocomplete="off" spellcheck="false" placeholder="whisper-1" />
+                <p class="hint">Defaults to whisper-1 for OpenAI-compatible providers; required for Google.</p>
               </div>
               <p class="hint">
                 Safety: QQ sessions share this machine. File and shell access outside the default workspace needs the

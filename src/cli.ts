@@ -219,6 +219,7 @@ function describeKey(provider: ProviderConfig): string {
     allowShell: true,
     allowBrowser: true,
     browserHeadless: false,
+    permissionMode: "ask",
     shellTimeoutSeconds: 600,
   }).providers[0];
   if (!summary?.hasKey) return "no key";

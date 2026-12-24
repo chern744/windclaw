@@ -217,9 +217,7 @@ async function ensureAccess(
   ]);
   if (!approved) {
     throw new Error(
-      context.signal.aborted
-        ? "Stopped by user."
-        : `Access to ${resolved.relative} was denied by the user.`,
+      context.signal.aborted ? "Stopped by user." : `Access to ${resolved.relative} was denied.`,
     );
   }
 }
@@ -399,11 +397,11 @@ export function createTools(deps: ToolDeps): ToolDef[] {
   tools.push({
     ...spec(
       "read",
-      "Read a text or image file from the workspace. Text is returned with a header and no line numbers. Use offset and limit for large files. Images are attached for you when the model supports vision.",
+      "Read a text or image file from the workspace. Use offset and limit for large files; images are attached when vision is enabled.",
       {
-        path: { type: "string", description: "File path relative to the workspace root." },
+        path: { type: "string", description: "Path relative to the workspace root." },
         offset: { type: "integer", minimum: 1, description: "First line to return (1-based). Default 1." },
-        limit: { type: "integer", minimum: 1, maximum: 5000, description: "Maximum number of lines. Default 2000." },
+        limit: { type: "integer", minimum: 1, maximum: 5000, description: "Maximum lines. Default 2000." },
       },
       ["path"],
     ),
@@ -465,10 +463,10 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "write",
-        "Create a new file or completely replace an existing text file in the workspace. Parent directories are created. Prefer edit for small changes to existing files.",
+        "Create a file or replace its full contents; parent directories are created. Prefer edit for small changes.",
         {
-          path: { type: "string", description: "File path relative to the workspace root." },
-          content: { type: "string", description: "The complete file content to write." },
+          path: { type: "string", description: "Path relative to the workspace root." },
+          content: { type: "string", description: "Complete file content." },
         },
         ["path", "content"],
       ),
@@ -507,12 +505,12 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "edit",
-        "Make an exact string replacement in a text file. oldString must match the file exactly and must be unique unless replaceAll is true. Read the file first. Include enough surrounding context to make the match unique.",
+        "Replace an exact, unique string in a text file. Read the file first; add surrounding context to disambiguate, or set replaceAll.",
         {
-          path: { type: "string", description: "File path relative to the workspace root." },
+          path: { type: "string", description: "Path relative to the workspace root." },
           oldString: { type: "string", description: "Exact text to replace, including indentation." },
-          newString: { type: "string", description: "Replacement text. Use an empty string to delete." },
-          replaceAll: { type: "boolean", description: "Replace every occurrence instead of requiring a unique match." },
+          newString: { type: "string", description: "Replacement text; empty deletes." },
+          replaceAll: { type: "boolean", description: "Replace every occurrence. Default false." },
         },
         ["path", "oldString", "newString"],
       ),
@@ -557,10 +555,10 @@ export function createTools(deps: ToolDeps): ToolDef[] {
   tools.push({
     ...spec(
       "ls",
-      "List files and directories in the workspace. Directories are shown with a trailing slash. Heavy folders such as node_modules and .git are skipped.",
+      "List files and directories; directories end with a slash. Heavy folders such as node_modules and .git are skipped.",
       {
-        path: { type: "string", description: "Directory path relative to the workspace root. Default '.'." },
-        depth: { type: "integer", minimum: 1, maximum: 4, description: "How many levels to show. Default 1." },
+        path: { type: "string", description: "Directory relative to the workspace. Default '.'." },
+        depth: { type: "integer", minimum: 1, maximum: 4, description: "Levels to show. Default 1." },
       },
     ),
     async run(args, context) {
@@ -628,11 +626,11 @@ export function createTools(deps: ToolDeps): ToolDef[] {
   tools.push({
     ...spec(
       "grep",
-      "Search text files in the workspace with a regular expression and return matching lines as path:line:text. Use this to locate code before reading it.",
+      "Search text files with a regular expression; returns path:line:text. Locate code before reading it.",
       {
         pattern: { type: "string", description: "Regular expression to search for." },
         path: { type: "string", description: "File or directory relative to the workspace. Default '.'." },
-        include: { type: "string", description: "Optional glob filter such as *.ts or src/*.css." },
+        include: { type: "string", description: "Glob filter such as *.ts." },
         ignoreCase: { type: "boolean", description: "Case-insensitive search. Default false." },
         literal: { type: "boolean", description: "Treat pattern as literal text instead of a regex." },
         maxResults: { type: "integer", minimum: 1, maximum: 200, description: "Maximum matching lines. Default 50." },
@@ -732,26 +730,25 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "shell",
-        "Run a non-interactive shell command in the workspace and return its output. Use this for builds, tests, package installs, git, and other terminal work. Commands have a timeout, cannot read stdin, and run in the workspace by default. Set background: true for long commands such as renders or servers; the timeout does not apply and the command keeps running between turns. On Windows the command runs in cmd.exe; on macOS and Linux it runs in the user's shell.",
+        "Run a non-interactive command and return its output. Has a timeout and cannot read stdin. Use background: true for long commands such as servers or renders; they keep running between turns. Runs in cmd.exe on Windows and the user's shell elsewhere.",
         {
           command: {
             type: "string",
-            description: "The shell command to run. Use non-interactive flags such as --yes or --no-input.",
+            description: "Command to run; use non-interactive flags.",
           },
           cwd: {
             type: "string",
-            description: "Working directory relative to the workspace root. Default '.'.",
+            description: "Working directory relative to the workspace. Default '.'.",
           },
           timeoutSeconds: {
             type: "integer",
             minimum: 1,
             maximum: SHELL_MAX_TIMEOUT_SECONDS,
-            description: `Maximum run time in seconds up to ${SHELL_MAX_TIMEOUT_SECONDS}. Default ${deps.shellTimeoutSeconds}. Ignored for background commands.`,
+            description: `Timeout in seconds up to ${SHELL_MAX_TIMEOUT_SECONDS}. Default ${deps.shellTimeoutSeconds}; ignored in background.`,
           },
           background: {
             type: "boolean",
-            description:
-              "Start the command in the background and return a job id immediately. Use shell_status to check progress and shell_stop to terminate it.",
+            description: "Run in the background and return a job id.",
           },
         },
         ["command"],
@@ -800,7 +797,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
           if (!approved) {
             const reason = context.signal.aborted
               ? "Stopped by user."
-              : "The user denied running this command outside the workspace.";
+              : "Access outside the workspace was denied.";
             return {
               content: `${header}\n\n${reason}`,
               isError: true,
@@ -871,14 +868,14 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "shell_status",
-        "Check a background shell job started with the shell tool (background: true). Returns whether it is still running, its exit code, and new output since the last check. Set waitSeconds to wait for it to finish. Omit id to list background jobs in this workspace.",
+        "Check a background shell job: running state, exit code, and new output since the last check. waitSeconds waits for it to finish; omit id to list jobs.",
         {
-          id: { type: "string", description: "Job id returned by the shell tool." },
+          id: { type: "string", description: "Job id returned by shell." },
           waitSeconds: {
             type: "integer",
             minimum: 0,
             maximum: 120,
-            description: "Wait up to this many seconds for the job to finish. Default 0 (return immediately).",
+            description: "Seconds to wait for the job to finish. Default 0.",
           },
         },
         [],
@@ -1002,12 +999,12 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_navigate",
-        "Open a URL in Windclaw's browser window and return what is on the page, including numbered element refs. Use browser_snapshot, browser_click, and browser_type to work with the page. The browser profile is shared and keeps logins between runs.",
+        "Open a URL and return the page text with numbered element refs. The shared profile keeps logins between runs.",
         {
-          url: { type: "string", description: "HTTP or HTTPS URL to open." },
+          url: { type: "string", description: "HTTP or HTTPS URL." },
           newTab: {
             type: "boolean",
-            description: "Open a new tab instead of navigating the current one.",
+            description: "Open a new tab instead of the current one.",
           },
         },
         ["url"],
@@ -1041,13 +1038,13 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_snapshot",
-        "Read the current browser page as text: numbered refs for links, buttons, and fields, plus headings and page text. Take a new snapshot whenever the page changed so refs stay accurate.",
+        "Read the current page as text: numbered refs for links, buttons, and fields, plus headings and text. Take a fresh snapshot after the page changes.",
         {
           maxChars: {
             type: "integer",
             minimum: 1000,
             maximum: 60000,
-            description: "Maximum characters to return. Default 12000.",
+            description: "Maximum characters. Default 12000.",
           },
         },
         [],
@@ -1083,10 +1080,10 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_type",
-        "Type text into a numbered field from the latest browser snapshot. Set submit: true to press Enter afterwards, for search boxes and single-field forms.",
+        "Type into a numbered field from the latest snapshot. Set submit: true to press Enter afterwards.",
         {
-          ref: { type: "integer", description: "The [n] ref of the field from browser_snapshot." },
-          text: { type: "string", description: "The text to type." },
+          ref: { type: "integer", description: "The [n] ref of the field." },
+          text: { type: "string", description: "Text to type." },
           submit: { type: "boolean", description: "Press Enter after typing. Default false." },
         },
         ["ref", "text"],
@@ -1107,7 +1104,7 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_key",
-        "Press a key in the browser, for example to close a dialog (Escape) or move through a list (ArrowDown). Supported keys: Enter, Escape, Tab, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown, Space.",
+        "Press a browser key: Enter, Escape, Tab, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown, Space.",
         {
           key: { type: "string", description: "One of the supported key names." },
         },
@@ -1123,9 +1120,9 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_screenshot",
-        "Take a screenshot of the browser page and attach it as an image, so you can see layout, charts, or anything the text snapshot cannot convey. Use fullPage: true to capture the whole scrollable page.",
+        "Screenshot the page as an attached image. Use fullPage: true for the whole scrollable page.",
         {
-          fullPage: { type: "boolean", description: "Capture the full scrollable page. Default false (viewport only)." },
+          fullPage: { type: "boolean", description: "Capture the full scrollable page. Default false." },
         },
         [],
       ),
@@ -1151,11 +1148,11 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "browser_evaluate",
-        "Run JavaScript in the browser page and return the result as text. Use it to extract data the text snapshot cannot convey, or to inspect state. The script can change or break the page; reload with browser_navigate if needed.",
+        "Run JavaScript in the page and return the result as text. Use it for data the snapshot cannot show; it can change the page.",
         {
           expression: {
             type: "string",
-            description: "JavaScript expression to evaluate. Return a value; it is serialized to text.",
+            description: "JavaScript expression; return a value.",
           },
         },
         ["expression"],
@@ -1176,10 +1173,10 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "web_search",
-        "Search the public web. Use this when you need current information, documentation, or facts you are not confident about. Returns titles, URLs, and snippets. Follow up with fetch_url to read a source.",
+        "Search the public web for current information; returns titles, URLs, and snippets. Use fetch_url to read a source.",
         {
           query: { type: "string", description: "Search query." },
-          maxResults: { type: "integer", minimum: 1, maximum: 10, description: "Number of results. Default 5." },
+          maxResults: { type: "integer", minimum: 1, maximum: 10, description: "Results to return. Default 5." },
         },
         ["query"],
       ),
@@ -1207,10 +1204,10 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "fetch_url",
-        "Fetch a public web page and return its readable text. Use after web_search to read a promising source, or when the user gives you a URL.",
+        "Fetch a public web page and return its readable text. Use after web_search or when the user gives a URL.",
         {
           url: { type: "string", description: "HTTP or HTTPS URL." },
-          maxChars: { type: "integer", minimum: 1000, maximum: 50000, description: "Maximum characters to return. Default 20000." },
+          maxChars: { type: "integer", minimum: 1000, maximum: 50000, description: "Maximum characters. Default 20000." },
         },
         ["url"],
       ),
@@ -1243,14 +1240,14 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "ask_user",
-        "Ask the user a clarifying question and wait for their reply. Use it when you need a decision, a missing value, or confirmation before acting — not for information you can find in the workspace or on the web. Offer short choices when they fit. The user's reply arrives as the result of this tool.",
+        "Ask the user a clarifying question and wait for the reply. Use it for a decision, missing value, or confirmation — not for information you can find yourself. Offer short choices when they fit.",
         {
-          question: { type: "string", description: "The question to show the user. Be specific and self-contained." },
+          question: { type: "string", description: "Question to show the user; be specific." },
           choices: {
             type: "array",
             items: { type: "string" },
             maxItems: 6,
-            description: "Optional short options the user can pick from instead of typing.",
+            description: "Optional short options to pick from.",
           },
         },
         ["question"],
@@ -1295,11 +1292,11 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     tools.push({
       ...spec(
         "rename_session",
-        "Rename the current conversation to a short, descriptive title. The user sees the title in their conversation list, so make it specific to the topic (a few words, at most 52 characters).",
+        "Rename this conversation to a short, topic-specific title (a few words, at most 52 characters).",
         {
           title: {
             type: "string",
-            description: "The new conversation title, at most 52 characters.",
+            description: "New title, at most 52 characters.",
           },
         },
         ["title"],

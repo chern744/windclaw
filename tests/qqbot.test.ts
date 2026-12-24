@@ -12,7 +12,29 @@ import path from "node:path";
 import test from "node:test";
 import { normalizeConfig } from "../src/config.ts";
 import { stopAllBackgroundJobs } from "../src/background.ts";
-import { ChatSessionMap, QqGateway, QqTokenManager, botAddressed, chunkReply, createQqBotState, extractEmbeddedImages, extractQuote, handleDispatch, senderLabel, stripMention } from "../src/qqbot.ts";
+import {
+  ChatSessionMap,
+  QqGateway,
+  QqTokenManager,
+  botAddressed,
+  chunkReply,
+  composeMessageText,
+  createQqBotState,
+  extractAttachments,
+  extractEmbeddedImages,
+  extractMessageText,
+  extractQuote,
+  faceMarkupInfo,
+  handleDispatch,
+  isVoiceAttachment,
+  readMentions,
+  renderFaces,
+  renderMentions,
+  safeFileName,
+  saveWorkspaceFile,
+  senderLabel,
+  stripMention,
+} from "../src/qqbot.ts";
 import { findOutsideCommandPaths } from "../src/tools.ts";
 import {
   cancelElevationsForSession,
@@ -120,6 +142,7 @@ test("extractQuote reads the quote shapes QQ actually sends", () => {
   assert.deepEqual(extractQuote({ content: "hello", msg_elements: [] }), {
     text: "",
     images: [],
+    files: [],
     referenceId: undefined,
   });
   assert.equal(extractQuote({ content: "hi", msg_elements: [{ message_type: 0, content: "hi" }] }).text, "");
@@ -131,6 +154,169 @@ test("extractQuote reads the quote shapes QQ actually sends", () => {
     { message_type: 103, msg_elements: [{ attachments: [{ content_type: "image/png", url: "https://cdn.example/q.png" }] }] },
   ]);
   assert.deepEqual(embedded.map((image) => image.url), ["https://cdn.example/own.jpg", "https://cdn.example/q.png"]);
+});
+
+test("extractMessageText reads forwarded chat records, composeMessageText dedupes", () => {
+  // A forwarded chat record (聊天记录, message_type 102): the text lives only in
+  // msg_elements, not in `content`.
+  const forwarded = {
+    message_type: 102,
+    content: "",
+    msg_elements: [
+      {
+        message_type: 102,
+        msg_elements: [
+          { message_type: 0, content: "=== 消息 1 ===\n[消息内容] dinner at eight" },
+          { message_type: 0, content: "=== 消息 2 ===\n[消息内容] count me in" },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    extractMessageText(forwarded),
+    "=== 消息 1 ===\n[消息内容] dinner at eight\n=== 消息 2 ===\n[消息内容] count me in",
+  );
+  assert.equal(composeMessageText("", forwarded), extractMessageText(forwarded));
+
+  // A plain message whose elements merely mirror `content` is not duplicated.
+  const mirrored = { content: "hi", msg_elements: [{ message_type: 0, content: "hi" }] };
+  assert.equal(composeMessageText("hi", mirrored), "hi");
+
+  // A quote (103) is someone else's text and stays out of the message body.
+  const quoting = {
+    content: "look",
+    msg_elements: [{ message_type: 103, content: "the quoted sentence" }],
+  };
+  assert.equal(extractMessageText(quoting), "");
+  assert.equal(composeMessageText("look", quoting), "look");
+
+  // Own text plus a forwarded record ride together.
+  const both = {
+    content: "@Windclaw read this",
+    msg_elements: [{ message_type: 102, content: "=== 消息 1 ===\n[消息内容] hello" }],
+  };
+  assert.equal(composeMessageText(stripMention(both.content, "Windclaw"), both), "read this\n=== 消息 1 ===\n[消息内容] hello");
+});
+
+test("extractAttachments splits images from files, own and embedded", () => {
+  const attachments = extractAttachments({
+    attachments: [
+      { contentType: "image/png", url: "https://cdn.example/a.png", filename: "a.png" },
+      { content_type: "file", url: "https://cdn.example/report.pdf", filename: "report.pdf", size: 2048 },
+    ],
+    msg_elements: [
+      {
+        message_type: 102,
+        attachments: [
+          { content_type: "image/jpeg", url: "https://cdn.example/b.jpg" },
+          { content_type: "voice/wav", url: "https://cdn.example/v.wav", filename: "v.wav" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(
+    attachments.images.map((image) => image.filename),
+    ["a.png", "image"],
+  );
+  assert.deepEqual(
+    attachments.files.map((file) => [file.filename, file.contentType]),
+    [
+      ["report.pdf", "file"],
+      ["v.wav", "voice/wav"],
+    ],
+  );
+  assert.equal(attachments.files[0]!.size, 2048);
+
+  // Voice messages keep QQ's WAV conversion URL and its own ASR text.
+  const voice = extractAttachments({
+    attachments: [
+      {
+        content_type: "voice",
+        url: "https://cdn.example/v.silk",
+        voice_wav_url: "//cdn.example/v.wav",
+        asr_refer_text: " 你好呀 ",
+        filename: "v.silk",
+      },
+    ],
+  });
+  assert.equal(voice.files.length, 1);
+  assert.equal(isVoiceAttachment(voice.files[0]!), true);
+  assert.equal(isVoiceAttachment({ contentType: "audio/wav" }), true);
+  assert.equal(isVoiceAttachment({ contentType: "image/png" }), false);
+  assert.equal(voice.files[0]!.voiceWavUrl, "https://cdn.example/v.wav");
+  assert.equal(voice.files[0]!.asrText, "你好呀");
+});
+
+test("safeFileName strips path parts and device names; saveWorkspaceFile never overwrites", () => {
+  assert.equal(safeFileName("booking.pdf"), "booking.pdf");
+  assert.equal(safeFileName("../../evil.exe"), "evil.exe");
+  assert.equal(safeFileName("a\\b\\c.txt"), "c.txt");
+  assert.equal(safeFileName("we:ird*name?.txt"), "we_ird_name_.txt");
+  assert.equal(safeFileName("CON"), "_CON");
+  assert.equal(safeFileName("..."), "file");
+  assert.equal(safeFileName(""), "file");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "windclaw-qq-files-"));
+  try {
+    assert.equal(saveWorkspaceFile(dir, "report.pdf", Buffer.from("one")), "qq-files/report.pdf");
+    assert.equal(saveWorkspaceFile(dir, "report.pdf", Buffer.from("two")), "qq-files/report-1.pdf");
+    assert.equal(saveWorkspaceFile(dir, "../../escape.txt", Buffer.from("x")), "qq-files/escape.txt");
+    assert.equal(fs.readFileSync(path.join(dir, "qq-files", "report.pdf"), "utf8"), "one");
+    assert.equal(fs.readFileSync(path.join(dir, "qq-files", "report-1.pdf"), "utf8"), "two");
+    assert.equal(fs.existsSync(path.join(dir, "..", "escape.txt")), false, "nothing escapes the workspace");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("QQ face markup decodes to its [description] form", () => {
+  // Real payload shapes: big faces carry their name in ext, tiny ones too.
+  const face = (text: string, type = 4, id = "") =>
+    `<faceType=${type},faceId="${id}",ext="${Buffer.from(JSON.stringify({ text }), "utf8").toString("base64")}">`;
+  assert.equal(renderFaces(face("[诶嘿]")), "[诶嘿]");
+  assert.equal(renderFaces(`hello ${face("捂脸", 1, "264")} there`), "hello [捂脸] there");
+  // An ext with no text, and a broken ext, still give a short label.
+  assert.equal(renderFaces(face("", 6, "0")), "[emoji]");
+  assert.equal(renderFaces('<faceType=1,faceId="8",ext="%%%">'), "[emoji #8]");
+  assert.equal(renderFaces("plain text"), "plain text");
+
+  // QQ also ships an attachment description markup; it is the `[图片]` label.
+  const description = (text: string) =>
+    `<attachmentType="image/jpeg",attachmentIndex=0,description="${Buffer.from(JSON.stringify({ text }), "utf8").toString("base64")}">`;
+  assert.equal(renderFaces(description("[图片]")), "[图片]");
+  assert.equal(renderFaces(`${face("[诶嘿]")} ${description("[图片]")}`), "[诶嘿] [图片]");
+
+  // Emoji-only text (markup, no words) is what marks a message as an emoji.
+  assert.deepEqual(faceMarkupInfo(face("[诶嘿]")), { faces: 1, other: false });
+  assert.deepEqual(faceMarkupInfo(`${face("[诶嘿]")}${face("[笑]")}`), { faces: 2, other: false });
+  assert.deepEqual(faceMarkupInfo(`${face("[诶嘿]")} hi`), { faces: 1, other: true });
+  assert.deepEqual(faceMarkupInfo("[图片]"), { faces: 0, other: true });
+});
+
+test("mentions render as readable labels; only the bot's leading mention is stripped", () => {
+  // A leading marker is the bot's own and goes away; markers further inside
+  // the text belong to other members and must survive.
+  assert.equal(stripMention("<@!bot> hey <@carol> look"), "hey <@carol> look");
+  assert.equal(stripMention("hey <@!carol> look"), "hey <@!carol> look");
+
+  const mentions = readMentions({
+    mentions: [
+      { member_openid: "bot-openid", is_you: true, username: "Windclaw" },
+      { member_openid: "carol", username: "Carol", member_nickname: "小红", scope: "single" },
+    ],
+  });
+  assert.deepEqual(mentions, [
+    { openid: "bot-openid", name: "Windclaw", isYou: true },
+    { openid: "carol", name: "小红", isYou: false },
+  ]);
+
+  const aliases: Record<string, string> = { carol: "user 2" };
+  const aliasFor = (openid: string) => aliases[openid] ?? "";
+  assert.equal(
+    renderMentions("<@bot-openid> ask <@carol> about <@ghost>", mentions, aliasFor),
+    "@you ask @user 2 (小红) about @someone",
+  );
+  assert.equal(renderMentions("no markers here", mentions, aliasFor), "no markers here");
 });
 
 test("botAddressed trusts mentions[].is_you, not content markers", () => {
@@ -295,6 +481,18 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
         res.end(png);
         return;
       }
+      // A file attachment download (quoted / attached documents).
+      if (req.url === "/booking.pdf" || req.url === "/menu-plain.txt") {
+        res.writeHead(200, { "Content-Type": req.url === "/booking.pdf" ? "application/pdf" : "text/plain" });
+        res.end(req.url === "/booking.pdf" ? "%PDF-1.4 booking" : "seven o'clock");
+        return;
+      }
+      // A voice message download (QQ's WAV conversion of the clip).
+      if (req.url === "/voice.wav") {
+        res.writeHead(200, { "Content-Type": "audio/wav" });
+        res.end(Buffer.from("RIFF....WAVEfmt "));
+        return;
+      }
       sentMessages.push({ url: req.url ?? "", body: text ? JSON.parse(text) : {} });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
@@ -306,12 +504,20 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
 
   // --- mock OpenAI provider: one streaming text reply per turn ---
   const providerRequests: Array<Record<string, unknown>> = [];
+  const transcribeRequests: string[] = [];
   const providerServer = http.createServer((req, res) => {
     let text = "";
     req.on("data", (chunk) => {
       text += chunk;
     });
     req.on("end", () => {
+      // Speech-to-text for QQ voice messages without QQ's own ASR text.
+      if ((req.url ?? "").endsWith("/audio/transcriptions")) {
+        transcribeRequests.push(text);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ text: "七点见" }));
+        return;
+      }
       providerRequests.push(text ? JSON.parse(text) : {});
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.write(`data: ${JSON.stringify({ id: "m", choices: [{ index: 0, delta: { content: "QQ reply " } }] })}\n\n`);
@@ -373,6 +579,8 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
     assert.match(JSON.stringify(providerRequests[0]), /\[from QQ user 1\] hello there/);
 
     // A second message continues the same session (previous context).
+    // GROUP_AT_MESSAGE_CREATE is only ever sent for @-messages, so the event
+    // itself counts as addressed even when QQ strips the mention marker.
     const before = session.messages.length;
     await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
       id: "msg-2",
@@ -561,6 +769,316 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
     // after the session was saved and re-read.
     assert.match(JSON.stringify(providerRequests.at(-1)), /\[from QQ user 3\] what about this\?/);
     assert.equal(current.history.get("g:chat1")?.length ?? 0, 0, "the mention consumed the buffered quote");
+
+    // --- an unmentioned full-mode message (GROUP_MESSAGE_CREATE) is buffered
+    // --- under that event name; the @-message event is answered instead.
+    const turnsBeforePlain = providerRequests.length;
+    const sendsBeforePlain = groupSend().length;
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "plain-1",
+      group_openid: "chat1",
+      content: "did anyone book the table?",
+      author: { member_openid: "carol", member_nickname: "小红" },
+      mentions: [],
+    });
+    assert.equal(providerRequests.length, turnsBeforePlain, "an unmentioned message starts no turn");
+    assert.equal(groupSend().length, sendsBeforePlain, "and sends no reply");
+    assert.equal(current.history.get("g:chat1")?.length, 1, "it is buffered as history");
+
+    // A forwarded chat record (聊天记录, message_type 102) carries its text in
+    // msg_elements only; it is captured instead of dropped, and its image and
+    // file ride along to the next mention.
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "forward-1",
+      group_openid: "chat1",
+      content: "",
+      message_type: 102,
+      author: { member_openid: "carol", member_nickname: "小红" },
+      mentions: [],
+      msg_elements: [
+        {
+          message_type: 102,
+          msg_elements: [
+            {
+              message_type: 0,
+              content: "=== 消息 1 ===\n[消息内容] seven o'clock works",
+              attachments: [
+                { content_type: "image/png", filename: "menu.png", url: `http://127.0.0.1:${qqPort}/img.png` },
+                { content_type: "file", filename: "booking.pdf", url: `http://127.0.0.1:${qqPort}/booking.pdf` },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(current.history.get("g:chat1")?.length, 2, "the forwarded record is buffered with the plain message");
+
+    const mediaBeforeHistory = fs.existsSync(mediaDir) ? fs.readdirSync(mediaDir).length : 0;
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "mention-after-forward",
+      group_openid: "chat1",
+      content: "@Windclaw what did they say?",
+      author: { member_openid: "bob", username: "Bob" },
+    });
+    const forwardedTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "mention-after-forward");
+    assert.ok(forwardedTurn, "the mention after the forwarded record is recorded");
+    const forwardedText = forwardedTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(
+      forwardedText,
+      /\[History messages\]\n\[from QQ user 2 \(小红\)\] did anyone book the table\?\n\[from QQ user 2 \(小红\)\] === 消息 1 ===\n\[消息内容\] seven o'clock works \(image\) \(file: booking\.pdf\)\n\[History messages end\]/,
+    );
+    // The buffered image is stored and attached to the turn; the file is named.
+    const forwardedImages = forwardedTurn!.parts.filter((part) => part.type === "image");
+    assert.equal(forwardedImages.length, 1, "the buffered image is attached to the mention's turn");
+    assert.ok(fs.readdirSync(mediaDir).length > mediaBeforeHistory, "the buffered image is in the media store");
+    // The buffered file is downloaded into the workspace and named by path.
+    assert.match(forwardedText, /\(file booking\.pdf \(file\) saved to qq-files\/booking\.pdf\)/);
+    const savedBooking = path.join(home, "qq-files", "booking.pdf");
+    assert.ok(fs.existsSync(savedBooking), "the file landed in the workspace");
+    assert.equal(fs.readFileSync(savedBooking, "utf8"), "%PDF-1.4 booking");
+    assert.deepEqual(forwardedTurn!.qqFiles, [{ name: "booking.pdf", path: "qq-files/booking.pdf" }]);
+    assert.match(JSON.stringify(providerRequests.at(-1)), /image_url/, "the provider receives the buffered image");
+    assert.equal(current.history.get("g:chat1")?.length ?? 0, 0, "the mention consumed the buffer");
+
+    // A later quote of that message points the agent at the file again.
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "quote-saved-file",
+      group_openid: "chat1",
+      content: "what is in that booking?",
+      author: { member_openid: "bob", username: "Bob" },
+      message_reference: { message_id: "mention-after-forward" },
+    });
+    const quoteFileTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "quote-saved-file");
+    assert.ok(quoteFileTurn, "the quote of the saved-file message is recorded");
+    const quoteFileText = quoteFileTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(quoteFileText, /\(file booking\.pdf from the quoted message is at qq-files\/booking\.pdf\)/);
+    // The original file is not downloaded a second time.
+    assert.equal(fs.readdirSync(path.join(home, "qq-files")).length, 1, "no duplicate copy of the file");
+
+    // --- a member @-mentioning another member keeps who was addressed: the
+    // --- marker becomes a readable `@user N (name)` label in history and in
+    // --- the turn, and the openid never reaches the provider.
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "mention-member",
+      group_openid: "chat1",
+      content: "<@carol> are you coming?",
+      author: { member_openid: "bob", username: "Bob" },
+      mentions: [{ member_openid: "carol", member_nickname: "小红", is_you: false, scope: "single" }],
+    });
+    assert.equal(current.history.get("g:chat1")?.length, 1, "the member-mention message is buffered");
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "mention-after-member",
+      group_openid: "chat1",
+      content: "<@bot-openid> ask <@carol> to bring the menu",
+      author: { member_openid: "bob", username: "Bob" },
+      mentions: [
+        { member_openid: "bot-openid", is_you: true, scope: "single" },
+        { member_openid: "carol", member_nickname: "小红", is_you: false, scope: "single" },
+      ],
+    });
+    const memberTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "mention-after-member");
+    assert.ok(memberTurn, "the mention after a member-mention is recorded");
+    const memberText = memberTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(
+      memberText,
+      /\[History messages\]\n\[from QQ user 3 \(Bob\)\] @user 2 \(小红\) are you coming\?\n\[History messages end\]/,
+    );
+    assert.match(
+      memberText,
+      /\[from QQ user 3 \(Bob\)\] ask @user 2 \(小红\) to bring the menu/,
+      "the bot's own leading mention is stripped, carol's is labelled",
+    );
+    // No openid and no raw marker ever reaches the provider. (Names such as
+    // "carol" in the fixtures are display names, not openids.)
+    assert.doesNotMatch(
+      JSON.stringify(providerRequests),
+      /<@|carol-openid|bot-openid/,
+      "no openid or raw mention marker reaches the provider",
+    );
+    // Mention-only members are numbered after the people who spoke.
+    assert.deepEqual(current.sessions.get(sessionId!)!.qqUsers, ["someone", "carol", "bob", "carol-openid"]);
+
+    // --- QQ emoji arrive twice: as `<faceType=…,ext="base64">` text and as the
+    // --- rendered picture in `attachments`. The agent gets the description,
+    // --- not the picture, and never the raw markup.
+    const faceMarkup = `<faceType=4,faceId="",ext="${Buffer.from(JSON.stringify({ text: "[CPU烧了]" }), "utf8").toString("base64")}">`;
+    const mediaBeforeFace = fs.readdirSync(mediaDir).length;
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "face-1",
+      group_openid: "chat1",
+      content: faceMarkup,
+      author: { member_openid: "carol", member_nickname: "小红" },
+      mentions: [],
+      attachments: [
+        { content_type: "image/png", filename: "emoji.png", url: `http://127.0.0.1:${qqPort}/img.png` },
+      ],
+    });
+    const buffered = current.history.get("g:chat1");
+    assert.equal(buffered?.length, 1, "the emoji message is buffered");
+    assert.equal(buffered?.[0]?.images.length ?? -1, 0, "the emoji picture is not kept as an image");
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "mention-after-face",
+      group_openid: "chat1",
+      content: "what did that emoji mean?",
+      author: { member_openid: "bob", username: "Bob" },
+    });
+    const faceTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "mention-after-face");
+    assert.ok(faceTurn, "the mention after the emoji is recorded");
+    const faceText = faceTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(
+      faceText,
+      /\[History messages\]\n\[from QQ user 2 \(小红\)\] \[CPU烧了\]\n\[History messages end\]/,
+    );
+    assert.equal(faceTurn!.parts.filter((part) => part.type === "image").length, 0, "no emoji image is attached");
+    assert.equal(fs.readdirSync(mediaDir).length, mediaBeforeFace, "the emoji picture is never downloaded");
+    assert.doesNotMatch(JSON.stringify(providerRequests), /faceType=/, "the raw face markup never reaches the provider");
+
+    // A mention that carries an emoji plus a real picture keeps the picture.
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "face-and-photo",
+      group_openid: "chat1",
+      content: `${faceMarkup} look at this`,
+      author: { member_openid: "bob", username: "Bob" },
+      attachments: [
+        { content_type: "image/png", filename: "photo.png", url: `http://127.0.0.1:${qqPort}/img.png` },
+      ],
+    });
+    const mixedTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "face-and-photo");
+    assert.ok(mixedTurn, "the mixed message is recorded");
+    const mixedText = mixedTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(mixedText, /\[CPU烧了\] look at this/);
+    assert.equal(mixedTurn!.parts.filter((part) => part.type === "image").length, 1, "the real picture is kept");
+
+    // --- a message whose quote carries a file: the file is downloaded into
+    // --- the workspace and its path reaches the agent.
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "quote-file",
+      group_openid: "chat1",
+      content: "read the menu please",
+      author: { member_openid: "bob", username: "Bob" },
+      msg_elements: [
+        {
+          message_type: 103,
+          content: "here is the menu",
+          attachments: [
+            {
+              content_type: "file",
+              filename: "menu-plain.txt",
+              url: `http://127.0.0.1:${qqPort}/menu-plain.txt`,
+            },
+          ],
+        },
+      ],
+    });
+    const quoteFileSavedTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "quote-file");
+    assert.ok(quoteFileSavedTurn, "the quoting message is recorded");
+    const quoteFileSavedText = quoteFileSavedTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(quoteFileSavedText, /\[Quoted message\]\nhere is the menu\n\[Quoted message ends\]/);
+    assert.match(quoteFileSavedText, /\(file menu-plain\.txt \(file\) saved to qq-files\/menu-plain\.txt\)/);
+    assert.equal(
+      fs.readFileSync(path.join(home, "qq-files", "menu-plain.txt"), "utf8"),
+      "seven o'clock",
+      "the quoted file is in the workspace with its bytes",
+    );
+    assert.deepEqual(quoteFileSavedTurn!.qqFiles, [{ name: "menu-plain.txt", path: "qq-files/menu-plain.txt" }]);
+    assert.match(JSON.stringify(providerRequests.at(-1)), /qq-files\/menu-plain\.txt/);
+
+    // --- voice messages in the chat history are transcribed. QQ sends its own
+    // --- ASR text (`asr_refer_text`), so no speech-to-text call is needed.
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "voice-in-history",
+      group_openid: "chat1",
+      content: "",
+      author: { member_openid: "carol", member_nickname: "小红" },
+      mentions: [],
+      attachments: [
+        {
+          content_type: "voice",
+          url: `http://127.0.0.1:${qqPort}/voice.silk`,
+          voice_wav_url: `http://127.0.0.1:${qqPort}/voice.wav`,
+          asr_refer_text: "明天八点见",
+          filename: "voice.silk",
+        },
+      ],
+    });
+    assert.equal(current.history.get("g:chat1")?.length, 1, "the voice message is buffered");
+    assert.equal(transcribeRequests.length, 0, "QQ's own ASR text needs no API call");
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "mention-after-voice",
+      group_openid: "chat1",
+      content: "what did she say?",
+      author: { member_openid: "bob", username: "Bob" },
+    });
+    const voiceTurn = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "mention-after-voice");
+    assert.ok(voiceTurn, "the mention after the voice message is recorded");
+    const voiceText = voiceTurn!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(voiceText, /\(voice voice\.silk transcribed by QQ: 明天八点见\)/);
+    assert.match(JSON.stringify(providerRequests.at(-1)), /transcribed by QQ: 明天八点见/);
+
+    // A voice message without QQ's ASR text falls back to the provider's
+    // /audio/transcriptions endpoint (whisper-1 by default).
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "voice-no-asr",
+      group_openid: "chat1",
+      content: "",
+      author: { member_openid: "bob", username: "Bob" },
+      attachments: [
+        {
+          content_type: "voice",
+          url: `http://127.0.0.1:${qqPort}/voice.silk`,
+          voice_wav_url: `http://127.0.0.1:${qqPort}/voice.wav`,
+          filename: "clip.wav",
+        },
+      ],
+    });
+    const voiceFallback = current.sessions
+      .get(sessionId!)!
+      .messages.find((message) => message.qqMessageId === "voice-no-asr");
+    assert.ok(voiceFallback, "the voice message without ASR text is answered");
+    const voiceFallbackText = voiceFallback!.parts
+      .filter((part) => part.type === "text")
+      .map((part) => (part as { text: string }).text)
+      .join("\n");
+    assert.match(voiceFallbackText, /\(voice clip\.wav transcribed: 七点见\)/);
+    assert.equal(transcribeRequests.length, 1, "one speech-to-text request was sent");
+    assert.match(transcribeRequests[0]!, /name="model"\r\n\r\nwhisper-1/);
+    assert.match(transcribeRequests[0]!, /filename="clip\.wav"/);
+    assert.equal(fs.existsSync(path.join(home, "qq-files", "clip.wav")), false, "voice clips are transcribed, not saved");
   } finally {
     stopAllElevations();
     qqServer.close();

@@ -36,7 +36,17 @@ export interface QqBotConfig {
   /** The only openid allowed to /approve or /deny elevation requests. */
   owner?: string;
   enabled?: boolean;
+  /** Provider id that transcribes QQ voice messages (defaults to the default provider). */
+  transcribeProvider?: string;
+  /** Transcription model id (defaults to `whisper-1` for OpenAI-compatible providers). */
+  transcribeModel?: string;
 }
+
+/**
+ * How requests for access outside the workspace are handled: deny them,
+ * approve them without asking, or ask the user (web card or QQ owner).
+ */
+export type PermissionMode = "ask" | "allow" | "deny";
 
 export interface AppConfig {
   providers: ProviderConfig[];
@@ -47,6 +57,8 @@ export interface AppConfig {
   allowShell: boolean;
   allowBrowser: boolean;
   browserHeadless: boolean;
+  /** Outside-workspace access policy. Defaults to "ask". */
+  permissionMode: PermissionMode;
   /** Chromium executable the browser tools should drive; empty means auto-detect. */
   browserPath?: string;
   shellTimeoutSeconds: number;
@@ -143,6 +155,11 @@ export interface ChatMessage {
   qqSender?: string;
   /** QQ nickname of the sender (QQ sessions only). */
   qqSenderName?: string;
+  /**
+   * QQ files (documents, voice, video) that were saved into the workspace for
+   * this message, so a later quote of it can point the agent at them again.
+   */
+  qqFiles?: Array<{ name: string; path: string }>;
 }
 
 export interface CompactionInfo {
@@ -160,6 +177,7 @@ export interface SessionAgentSettings {
   allowWrite: boolean;
   allowShell: boolean;
   allowBrowser: boolean;
+  permissionMode: PermissionMode;
   shellTimeoutSeconds: number;
   systemIdentity?: string;
   systemPromptExtra?: string;

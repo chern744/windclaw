@@ -5,6 +5,7 @@ import { clamp } from "./util.ts";
 import type {
   AppConfig,
   ModelInfo,
+  PermissionMode,
   ProviderConfig,
   ProviderKind,
   QqBotConfig,
@@ -63,6 +64,7 @@ export interface ConfigSummary {
   allowShell: boolean;
   allowBrowser: boolean;
   browserHeadless: boolean;
+  permissionMode: PermissionMode;
   browserPath?: string;
   shellTimeoutSeconds: number;
   systemPromptExtra?: string;
@@ -73,6 +75,8 @@ export interface ConfigSummary {
     secretHint?: string;
     owner?: string;
     enabled: boolean;
+    transcribeProvider?: string;
+    transcribeModel?: string;
   };
 }
 
@@ -273,12 +277,17 @@ export function defaultConfig(): AppConfig {
     allowShell: true,
     allowBrowser: true,
     browserHeadless: false,
+    permissionMode: "ask",
     shellTimeoutSeconds: 600,
   };
 }
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+export function normalizePermissionMode(value: unknown): PermissionMode {
+  return value === "allow" || value === "deny" ? value : "ask";
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -395,6 +404,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
     allowShell: typeof record.allowShell === "boolean" ? record.allowShell : true,
     allowBrowser: typeof record.allowBrowser === "boolean" ? record.allowBrowser : true,
     browserHeadless: record.browserHeadless === true,
+    permissionMode: normalizePermissionMode(record.permissionMode),
     shellTimeoutSeconds:
       typeof record.shellTimeoutSeconds === "number" && Number.isFinite(record.shellTimeoutSeconds)
         ? Math.round(clamp(record.shellTimeoutSeconds, 10, 3600))
@@ -428,14 +438,18 @@ export function normalizeConfig(raw: unknown): AppConfig {
     const appId = asString(qqbotRecord.appId).trim().slice(0, 64);
     const appSecret = asString(qqbotRecord.appSecret).trim().slice(0, 128);
     const owner = asString(qqbotRecord.owner).trim().slice(0, 128);
+    const transcribeProvider = asString(qqbotRecord.transcribeProvider).trim().slice(0, 64);
+    const transcribeModel = asString(qqbotRecord.transcribeModel).trim().slice(0, 128);
     const qqbot: QqBotConfig = { appId };
     if (appSecret) qqbot.appSecret = appSecret;
     if (owner) qqbot.owner = owner;
+    if (transcribeProvider) qqbot.transcribeProvider = transcribeProvider;
+    if (transcribeModel) qqbot.transcribeModel = transcribeModel;
     qqbot.enabled =
       typeof qqbotRecord.enabled === "boolean"
         ? qqbotRecord.enabled
         : Boolean(appId && appSecret);
-    if (appId || appSecret || owner) config.qqbot = qqbot;
+    if (appId || appSecret || owner || transcribeProvider || transcribeModel) config.qqbot = qqbot;
   }
   return config;
 }
@@ -549,6 +563,7 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
     allowShell: config.allowShell !== false,
     allowBrowser: config.allowBrowser !== false,
     browserHeadless: config.browserHeadless === true,
+    permissionMode: normalizePermissionMode(config.permissionMode),
     shellTimeoutSeconds: config.shellTimeoutSeconds ?? 600,
   };
   if (config.browserPath) summary.browserPath = config.browserPath;
@@ -566,6 +581,8 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
       owner: config.qqbot.owner,
       enabled: config.qqbot.enabled === true,
     };
+    if (config.qqbot.transcribeProvider) summary.qqbot.transcribeProvider = config.qqbot.transcribeProvider;
+    if (config.qqbot.transcribeModel) summary.qqbot.transcribeModel = config.qqbot.transcribeModel;
     if (secret) summary.qqbot.secretHint = secret.length <= 8 ? "saved" : `…${secret.slice(-4)}`;
   }
   return summary;

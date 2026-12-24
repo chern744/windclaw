@@ -313,6 +313,16 @@ function mergeQqbotSecrets(
   };
   const owner = typeof record.owner === "string" ? record.owner.trim().slice(0, 128) : existing?.owner;
   if (owner) merged.owner = owner;
+  const transcribeProvider =
+    typeof record.transcribeProvider === "string"
+      ? record.transcribeProvider.trim().slice(0, 64)
+      : existing?.transcribeProvider;
+  if (transcribeProvider) merged.transcribeProvider = transcribeProvider;
+  const transcribeModel =
+    typeof record.transcribeModel === "string"
+      ? record.transcribeModel.trim().slice(0, 128)
+      : existing?.transcribeModel;
+  if (transcribeModel) merged.transcribeModel = transcribeModel;
   if (record.appSecret === null) {
     // Clear the saved secret.
   } else if (typeof record.appSecret === "string" && record.appSecret.trim()) {
@@ -508,6 +518,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         typeof body.allowBrowser === "boolean" ? body.allowBrowser : config.allowBrowser,
       browserHeadless:
         typeof body.browserHeadless === "boolean" ? body.browserHeadless : config.browserHeadless,
+      permissionMode:
+        typeof body.permissionMode === "string" ? body.permissionMode : config.permissionMode,
       browserPath:
         typeof body.browserPath === "string" ? body.browserPath : config.browserPath,
       shellTimeoutSeconds:
@@ -799,6 +811,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           allowWrite: agentSettings.allowWrite,
           allowShell: agentSettings.allowShell,
           allowBrowser: agentSettings.allowBrowser,
+          permissionMode: agentSettings.permissionMode,
           shellTimeoutSeconds: agentSettings.shellTimeoutSeconds,
           systemIdentity: agentSettings.systemIdentity ?? config.systemIdentity,
           systemPromptExtra: agentSettings.systemPromptExtra ?? config.systemPromptExtra,
@@ -978,6 +991,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       action: string;
       callId?: string;
     }): Promise<boolean> => {
+      // The permission mode decides without a card when the policy is fixed.
+      if (effectiveConfig.permissionMode === "deny") return false;
+      if (effectiveConfig.permissionMode === "allow") return true;
       const sessionKey = `web:${session.id}`;
       const { id, wait } = requestElevation({
         sessionKey,

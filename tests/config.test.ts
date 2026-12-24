@@ -64,6 +64,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
     allowWrite: false,
     allowShell: false,
     allowBrowser: false,
+    permissionMode: "deny",
     browserHeadless: true,
     browserPath: "  custom/chrome.exe  ",
     shellTimeoutSeconds: 99_999,
@@ -101,6 +102,7 @@ test("normalizeConfig repairs providers and clamps settings", () => {
   assert.equal(config.allowWrite, false);
   assert.equal(config.allowShell, false);
   assert.equal(config.allowBrowser, false);
+  assert.equal(config.permissionMode, "deny");
   assert.equal(config.browserHeadless, true);
   assert.equal(config.browserPath, path.resolve("custom/chrome.exe"));
   assert.equal(config.shellTimeoutSeconds, 3600);
@@ -117,6 +119,7 @@ test("normalizeConfig falls back to safe defaults", () => {
     allowShell: true,
     allowBrowser: true,
     browserHeadless: false,
+    permissionMode: "ask",
     shellTimeoutSeconds: 600,
   });
 });

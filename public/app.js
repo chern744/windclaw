@@ -488,6 +488,11 @@ function cacheDom() {
   dom.chat = $("chat");
   dom.messages = $("messages");
   dom.emptyState = $("empty-state");
+  dom.requests = $("requests");
+  dom.requestsList = $("requests-list");
+  dom.requestsEmpty = $("requests-empty");
+  dom.requestsToggle = $("requests-toggle");
+  dom.requestsClose = $("close-requests");
   dom.composer = $("composer");
   dom.input = $("input");
   dom.attachments = $("attachments");
@@ -522,6 +527,7 @@ function cacheDom() {
   dom.allowWrite = $("allow-write");
   dom.allowShell = $("allow-shell");
   dom.allowBrowser = $("allow-browser");
+  dom.permissionMode = $("permission-mode");
   dom.browserHeadless = $("browser-headless");
   dom.browserPath = $("browser-path");
   dom.qqbotEnabled = $("qqbot-enabled");
@@ -530,6 +536,8 @@ function cacheDom() {
   dom.qqbotSecretHint = $("qqbot-secret-hint");
   dom.qqbotClearSecret = $("qqbot-clear-secret");
   dom.qqbotOwner = $("qqbot-owner");
+  dom.qqbotTranscribeProvider = $("qqbot-transcribe-provider");
+  dom.qqbotTranscribeModel = $("qqbot-transcribe-model");
   dom.shellTimeout = $("shell-timeout");
   dom.systemIdentity = $("system-identity");
   dom.systemExtra = $("system-extra");
@@ -544,6 +552,7 @@ function cacheDom() {
   dom.chatAllowWrite = $("chat-allow-write");
   dom.chatAllowShell = $("chat-allow-shell");
   dom.chatAllowBrowser = $("chat-allow-browser");
+  dom.chatPermissionMode = $("chat-permission-mode");
   dom.chatShellTimeout = $("chat-shell-timeout");
   dom.chatSystemIdentity = $("chat-system-identity");
   dom.chatSystemExtra = $("chat-system-extra");
@@ -567,6 +576,10 @@ function cacheDom() {
   dom.toasts = $("toasts");
 }
 
+function normalizePermissionMode(value) {
+  return value === "allow" || value === "deny" ? value : "ask";
+}
+
 function applyBootstrap(data) {
   state.boot = data;
   state.presets = Array.isArray(data.presets) ? data.presets : [];
@@ -582,6 +595,7 @@ function applyBootstrap(data) {
     allowShell: data.allowShell !== false,
     allowBrowser: data.allowBrowser !== false,
     browserHeadless: data.browserHeadless === true,
+    permissionMode: normalizePermissionMode(data.permissionMode),
     browserPath: typeof data.browserPath === "string" ? data.browserPath : "",
     qqbot: data.qqbot ?? null,
     shellTimeoutSeconds: typeof data.shellTimeoutSeconds === "number" ? data.shellTimeoutSeconds : 600,
@@ -601,6 +615,7 @@ function applyConfigSummary(summary) {
     allowShell: summary.allowShell !== false,
     allowBrowser: summary.allowBrowser !== false,
     browserHeadless: summary.browserHeadless === true,
+    permissionMode: normalizePermissionMode(summary.permissionMode),
     browserPath: typeof summary.browserPath === "string" ? summary.browserPath : "",
     qqbot: summary.qqbot ?? null,
     shellTimeoutSeconds:
@@ -938,6 +953,9 @@ function showFatal(message) {
 async function init() {
   cacheDom();
   bindEvents();
+  // Restore the requests panel preference (open by default on first visit).
+  if (readStorage(STORAGE_REQUESTS_OPEN) !== "0") openRequests();
+  else closeRequests();
   // Sessions changed outside this tab's own chat stream (QQ bot turns) arrive
   // on a broadcast channel and merge into the sidebar.
   const sessionEvents = new EventSource("/api/session-events");
@@ -1723,6 +1741,7 @@ function buildSettingsDraft() {
     allowWrite: config?.allowWrite !== false,
     allowShell: config?.allowShell !== false,
     allowBrowser: config?.allowBrowser !== false,
+    permissionMode: normalizePermissionMode(config?.permissionMode),
     browserHeadless: config?.browserHeadless === true,
     browserPath: config?.browserPath || "",
     shellTimeoutSeconds: config?.shellTimeoutSeconds || 600,
@@ -1735,6 +1754,8 @@ function buildSettingsDraft() {
       secretHint: config?.qqbot?.secretHint,
       owner: config?.qqbot?.owner ?? "",
       enabled: config?.qqbot?.enabled === true,
+      transcribeProvider: config?.qqbot?.transcribeProvider ?? "",
+      transcribeModel: config?.qqbot?.transcribeModel ?? "",
       _clearSecret: false,
     },
   };
@@ -1996,12 +2017,15 @@ function renderAgentSettings() {
   dom.allowShell.disabled = Boolean(state.boot?.readOnly);
   dom.allowBrowser.checked = draft.allowBrowser;
   dom.allowBrowser.disabled = Boolean(state.boot?.readOnly);
+  dom.permissionMode.value = draft.permissionMode;
   dom.browserHeadless.checked = draft.browserHeadless;
   dom.browserPath.value = draft.browserPath;
   dom.qqbotEnabled.checked = draft.qqbot.enabled;
   dom.qqbotAppId.value = draft.qqbot.appId;
   dom.qqbotAppSecret.value = draft.qqbot.appSecret;
   dom.qqbotOwner.value = draft.qqbot.owner;
+  dom.qqbotTranscribeProvider.value = draft.qqbot.transcribeProvider;
+  dom.qqbotTranscribeModel.value = draft.qqbot.transcribeModel;
   renderQqbotSecretHint();
   dom.shellTimeout.value = String(draft.shellTimeoutSeconds);
   dom.systemIdentity.value = draft.systemIdentity;
@@ -2086,6 +2110,7 @@ function openWorkspaceDialog() {
   dom.chatAllowWrite.checked = effective.allowWrite;
   dom.chatAllowShell.checked = effective.allowShell;
   dom.chatAllowBrowser.checked = effective.allowBrowser;
+  dom.chatPermissionMode.value = effective.permissionMode;
   dom.chatShellTimeout.value = String(effective.shellTimeoutSeconds);
   dom.chatSystemIdentity.value = effective.systemIdentity;
   dom.chatSystemExtra.value = effective.systemPromptExtra;
@@ -2107,6 +2132,9 @@ function effectiveAgentSettings() {
     allowWrite: stored ? stored.allowWrite !== false : config.allowWrite !== false,
     allowShell: stored ? stored.allowShell !== false : config.allowShell !== false,
     allowBrowser: stored ? stored.allowBrowser !== false : config.allowBrowser !== false,
+    permissionMode: normalizePermissionMode(
+      stored ? stored.permissionMode : config.permissionMode,
+    ),
     shellTimeoutSeconds: stored?.shellTimeoutSeconds ?? config.shellTimeoutSeconds ?? 600,
     systemIdentity: stored?.systemIdentity ?? config.systemIdentity ?? "",
     systemPromptExtra: stored?.systemPromptExtra ?? config.systemPromptExtra ?? "",
@@ -2118,6 +2146,7 @@ function collectChatAgentSettings() {
     allowWrite: dom.chatAllowWrite.checked,
     allowShell: dom.chatAllowShell.checked,
     allowBrowser: dom.chatAllowBrowser.checked,
+    permissionMode: normalizePermissionMode(dom.chatPermissionMode.value),
     shellTimeoutSeconds: Math.min(
       3600,
       Math.max(10, Math.round(Number(dom.chatShellTimeout.value) || 600)),
@@ -2460,6 +2489,9 @@ function handleSettingsInput(event) {
   } else if (target.id === "browser-headless") {
     draft.browserHeadless = target.checked;
     markSettingsDirty();
+  } else if (target.id === "permission-mode") {
+    draft.permissionMode = normalizePermissionMode(target.value);
+    markSettingsDirty();
   } else if (target.id === "browser-path") {
     draft.browserPath = target.value;
     markSettingsDirty();
@@ -2476,6 +2508,12 @@ function handleSettingsInput(event) {
     markSettingsDirty();
   } else if (target.id === "qqbot-owner") {
     draft.qqbot.owner = target.value;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-transcribe-provider") {
+    draft.qqbot.transcribeProvider = target.value;
+    markSettingsDirty();
+  } else if (target.id === "qqbot-transcribe-model") {
+    draft.qqbot.transcribeModel = target.value;
     markSettingsDirty();
   } else if (target.id === "qqbot-clear-secret") {
     draft.qqbot._clearSecret = true;
@@ -2691,12 +2729,15 @@ async function saveSettings() {
         allowWrite: draft.allowWrite,
         allowShell: draft.allowShell,
         allowBrowser: draft.allowBrowser,
+        permissionMode: draft.permissionMode,
         browserHeadless: draft.browserHeadless,
         browserPath: draft.browserPath.trim(),
         qqbot: {
           appId: draft.qqbot.appId.trim(),
           enabled: draft.qqbot.enabled,
           owner: draft.qqbot.owner.trim(),
+          transcribeProvider: draft.qqbot.transcribeProvider.trim(),
+          transcribeModel: draft.qqbot.transcribeModel.trim(),
           appSecret: draft.qqbot._clearSecret
             ? null
             : draft.qqbot.appSecret.trim() || undefined,
@@ -2807,6 +2848,7 @@ function buildUserMessage(text, images = [], options = {}) {
   message.append(bubble);
   if (options.messageId) {
     message.dataset.messageId = options.messageId;
+    message.dataset.requestLabel = requestsText(text);
     const actions = el("div", "msg-actions");
     const button = el("button", "msg-revert");
     button.type = "button";
@@ -3323,6 +3365,7 @@ function renderSessionMessages(session) {
     state.autoScroll = true;
     renderEmptyState();
   }
+  syncRequestEntries();
   maybeScroll(true);
 }
 
@@ -3332,10 +3375,101 @@ function renderUserLive(text, images, messageId) {
   // A steered message is rendered optimistically and then echoed back when the
   // running turn picks it up; keep a single bubble for the same id.
   if (messageId && hasUserMessage(messageId)) return;
-  dom.messages.append(buildUserMessage(text, images, { messageId }));
+  const node = buildUserMessage(text, images, { messageId });
+  dom.messages.append(node);
+  if (messageId) syncRequestEntry(messageId, text, images.length);
   updateChatView();
   state.autoScroll = true;
   maybeScroll(true);
+}
+
+/* ---------- requests panel (jump back through this conversation) ---------- */
+
+const STORAGE_REQUESTS_OPEN = "windclaw.requestsOpen";
+
+function requestsText(text) {
+  const trimmed = String(text ?? "").replace(/\s+/g, " ").trim();
+  return trimmed;
+}
+
+function openRequests() {
+  dom.requests.classList.add("open");
+  dom.requests.classList.remove("closed");
+  writeStorage(STORAGE_REQUESTS_OPEN, "1");
+  syncRequestEntries();
+}
+
+function closeRequests() {
+  dom.requests.classList.remove("open");
+  dom.requests.classList.add("closed");
+  writeStorage(STORAGE_REQUESTS_OPEN, "0");
+}
+
+function toggleRequests() {
+  if (dom.requests.classList.contains("open")) closeRequests();
+  else openRequests();
+}
+
+function scrollToMessage(messageId) {
+  if (!messageId) return;
+  const escaped =
+    typeof CSS !== "undefined" && CSS.escape ? CSS.escape(messageId) : messageId;
+  const target = dom.messages.querySelector(`[data-message-id="${escaped}"]`);
+  if (!target) {
+    toast("That message is not on screen.", "warn", 2000);
+    return;
+  }
+  state.autoScroll = false;
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+  target.classList.remove("jump-flash");
+  void target.offsetWidth; // restart the flash animation if it is still running
+  target.classList.add("jump-flash");
+}
+
+function syncRequestEntries() {
+  // The panel mirrors the user bubbles already painted in the chat, so it can
+  // simply be rebuilt from them whenever a turn settles.
+  if (state.live) return;
+  dom.requestsList.innerHTML = "";
+  const userMessages = qsa(".msg.user", dom.messages);
+  dom.requestsEmpty.classList.toggle("hidden", userMessages.length > 0);
+  userMessages.forEach((message, index) => {
+    const messageId = message.dataset.messageId || "";
+    const label =
+      requestsText(message.dataset.requestLabel || "") ||
+      requestsText(message.querySelector(".bubble")?.textContent) ||
+      "(empty request)";
+    const button = el("button", "request-item");
+    button.type = "button";
+    if (messageId) button.dataset.jump = messageId;
+    const indexEl = el("span", "request-index");
+    indexEl.textContent = String(index + 1);
+    const textEl = el("span", "request-text");
+    textEl.textContent = label;
+    button.append(indexEl, textEl);
+    dom.requestsList.append(button);
+  });
+}
+
+function syncRequestEntry(messageId, text, imageCount = 0) {
+  const label = requestsText(text);
+  if (!label && imageCount === 0) return;
+  const existing = dom.requestsList.querySelector(`[data-jump="${CSS.escape(messageId)}"]`);
+  if (existing) {
+    const textEl = existing.querySelector(".request-text");
+    if (textEl) textEl.textContent = label;
+    return;
+  }
+  const button = el("button", "request-item");
+  button.type = "button";
+  button.dataset.jump = messageId;
+  const indexEl = el("span", "request-index");
+  indexEl.textContent = String(dom.requestsList.childElementCount + 1);
+  const textEl = el("span", "request-text");
+  textEl.textContent = label;
+  button.append(indexEl, textEl);
+  dom.requestsList.append(button);
+  dom.requestsEmpty.classList.add("hidden");
 }
 
 function hasUserMessage(messageId) {
@@ -3589,7 +3723,9 @@ function handleUserEvent(message) {
     .filter((part) => part.type === "image" && typeof part.mediaId === "string")
     .map((part) => ({ mediaId: part.mediaId, name: part.name }));
   if (!text.trim() && images.length === 0) return;
-  dom.messages.append(buildUserMessage(text, images, { messageId: id }));
+  const node = buildUserMessage(text, images, { messageId: id });
+  dom.messages.append(node);
+  syncRequestEntry(id, text, images.length);
   updateChatView();
   state.autoScroll = true;
   maybeScroll(true);
@@ -4090,6 +4226,7 @@ function finalizeLive() {
   }
   state.live = null;
   updateChatView();
+  syncRequestEntries();
   maybeScroll(true);
 }
 
@@ -4617,6 +4754,13 @@ function handleChatClick(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
 
+  const jumpButton = target.closest("[data-jump]");
+  if (jumpButton) {
+    event.preventDefault();
+    scrollToMessage(jumpButton.dataset.jump);
+    return;
+  }
+
   const revertButton = target.closest("[data-revert]");
   if (revertButton) {
     event.preventDefault();
@@ -4772,6 +4916,11 @@ function handleGlobalKeydown(event) {
   if (!event.shiftKey && event.key === ",") {
     event.preventDefault();
     openSettings();
+    return;
+  }
+  if (event.shiftKey && (event.key === "R" || event.key === "r")) {
+    event.preventDefault();
+    toggleRequests();
   }
 }
 
@@ -4911,6 +5060,10 @@ function bindEvents() {
   dom.lightboxLayer.addEventListener("click", (event) => {
     if (event.target === dom.lightboxLayer) closeLightbox();
   });
+
+  dom.requestsClose.addEventListener("click", closeRequests);
+  dom.requestsToggle.addEventListener("click", toggleRequests);
+  dom.requestsList.addEventListener("click", handleChatClick);
 
   document.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener("resize", resizeInput);

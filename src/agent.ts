@@ -182,62 +182,40 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
     `Workspace root: ${options.workspace}`,
     `Platform: ${os.platform()} (${os.arch()})`,
     "",
-    "You can use tools to inspect the workspace, edit files, and search the web.",
-    "",
-    "Tool guidelines:",
-    "- Use paths relative to the workspace root. Never try to access files outside it without permission.",
-    "- Read a file before editing it. Use edit for surgical changes and write for new files or full rewrites.",
-    "- Match the existing style, imports, and structure of the code you change.",
-    "- Do not invent file contents or claim an edit succeeded unless a tool confirmed it.",
-    "- When a tool returns an error, explain it or try a different approach instead of repeating the same call.",
-    "- After making changes, briefly summarize what changed. Include file paths.",
+    "Work inside the workspace with relative paths; ask before reaching outside it. Read a file before changing it and match the existing style. Never claim a change succeeded unless a tool confirmed it; if a tool errors, adapt instead of repeating the call. Briefly summarize changes with file paths.",
     "",
     "Answer guidelines:",
-    "- Use Markdown. Put code in fenced blocks with a language tag.",
-    "- Be concise and direct. Do not pad answers with restatements.",
-    "- If the request is ambiguous and you cannot resolve it from the workspace, ask a short clarifying question.",
+    "- Use Markdown with tagged code fences.",
+    "- Be concise and direct.",
+    "- If the request is ambiguous and the workspace cannot resolve it, ask one short question.",
   ];
   if (nativeSearch) {
-    lines.push(
-      "- You have the provider's native web search available. Use it for current information and cite sources when it returns links.",
-    );
+    lines.push("- Provider-native web search is available; cite sources when you use it.");
   } else if (toolNames.includes("web_search")) {
-    lines.push(
-      "- Use web_search for current information and fetch_url to read a source. Cite URLs when you use web results.",
-    );
+    lines.push("- Use web_search for current information and cite the URLs you use.");
   } else {
-    lines.push(
-      "- Web search is not configured, so do not assume you can look things up online. Say so if current information is needed.",
-    );
+    lines.push("- Web search is not configured; do not claim to look things up online.");
   }
   if (toolNames.includes("shell")) {
     lines.push(
-      "- Use the shell tool for builds, tests, package installs, git, and other terminal work. Commands run non-interactively in the workspace; avoid commands that wait for input and use non-interactive flags where needed.",
+      "- Use shell for builds, tests, installs, git, and other terminal work; commands are non-interactive.",
     );
     if (toolNames.includes("shell_status")) {
       lines.push(
-        "- For long-running commands such as renders, large builds, or servers, start them with shell background: true, then check progress with shell_status and terminate them with shell_stop. Do not block a turn waiting on a long command.",
+        "- Start long-running commands with shell background: true and poll shell_status instead of blocking.",
       );
     }
   } else {
-    lines.push(
-      "- Shell commands are disabled for this run. Do not claim to have run terminal commands.",
-    );
+    lines.push("- Shell commands are disabled; do not claim to have run terminal commands.");
   }
   if (!writeAllowed) {
-    lines.push(
-      "- File writes are disabled for this run. You can read and search, but do not claim to have changed files.",
-    );
+    lines.push("- File writes are disabled; do not claim to have changed files.");
   }
   if (toolNames.includes("rename_session")) {
     lines.push(
-      "- Use rename_session to give the conversation a short, descriptive title once you understand its topic, or when the topic clearly changes.",
+      "- Call rename_session as soon as the conversation's topic is clear — typically right after your first reply — with a short, topic-specific title (a few words, at most 52 characters). Call it again if the topic changes.",
     );
   }
-  if (toolNames.length > 0) {
-    lines.push("", `Available tools: ${toolNames.join(", ")}.`);
-  }
-  if (options.model) lines.push(`Current model: ${options.model}.`);
   if (options.config.systemPromptExtra) {
     lines.push("", "Additional instructions from the user:", options.config.systemPromptExtra);
   }
