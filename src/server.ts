@@ -1009,12 +1009,19 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       });
       const approved = await wait;
       if (approved) {
-        const root = grantRootForPath(request.path.split("\n")[0] ?? request.path);
+        // A shell request can name several paths; an approval covers all of
+        // them (as it already does in QQ).
         session.grantedRoots ??= [];
-        if (!session.grantedRoots.some((existing) => existing.toLowerCase() === root.toLowerCase())) {
-          session.grantedRoots.push(root);
-          sessions.save(session);
+        let added = false;
+        for (const line of request.path.split("\n")) {
+          if (!line.trim()) continue;
+          const root = grantRootForPath(line.trim());
+          if (!session.grantedRoots.some((existing) => existing.toLowerCase() === root.toLowerCase())) {
+            session.grantedRoots.push(root);
+            added = true;
+          }
         }
+        if (added) sessions.save(session);
       }
       return approved;
     };

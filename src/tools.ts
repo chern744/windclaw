@@ -223,23 +223,59 @@ async function ensureAccess(
 }
 
 /**
+ * Whether a token can be an absolute path: a drive or UNC path on Windows,
+ * anything starting with `/` elsewhere.
+ */
+function isAbsolutePathToken(token: string, isWindows: boolean): boolean {
+  return isWindows ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(token) : token.startsWith("/");
+}
+
+/**
+ * Pull path candidates out of a command. Quoted runs — `"C:\Program Files\…"`
+ * or `'C:\Program Files\…'` — are a single argument, so they are taken whole;
+ * a quoted run that is not itself a path (a whole nested command, say
+ * `cmd /c "dir 'C:\Program Files'"`) is scanned again. Unquoted runs are split
+ * on shell delimiters.
+ */
+function collectPathTokens(command: string, isWindows: boolean, depth: number): string[] {
+  if (depth > 3) return [];
+  const tokens: string[] = [];
+  const unquoted = command.replace(/"[^"]*"|'[^']*'/g, (match) => {
+    const inner = match.slice(1, -1).trim();
+    if (inner) {
+      if (isAbsolutePathToken(inner, isWindows)) tokens.push(inner);
+      else tokens.push(...collectPathTokens(inner, isWindows, depth + 1));
+    }
+    return " ";
+  });
+  const pattern = isWindows
+    ? /(?:[A-Za-z]:\\|\\\\)[^\s"'`|<>&;()]{1,200}/g
+    : /(?:^|[\s("'`=])(\/[^\s"'`|<>&;()]{1,200})/g;
+  for (const match of unquoted.matchAll(pattern)) {
+    const token = (isWindows ? match[0] : match[1] ?? "").trim();
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+
+/**
  * Heuristic scan of a shell command for absolute paths that reach outside the
  * granted roots. Windows candidates need a drive letter or UNC prefix (so
  * flags like `cmd /c` never match); POSIX candidates are `/…` tokens after a
- * boundary. This is best-effort — a command can still touch other files
- * without naming them — and is only applied to QQ-driven sessions.
+ * boundary. Quoted arguments are kept whole, so `"C:\Program Files\App\x"` asks
+ * for that exact path instead of `C:\Program` — cutting at the space would
+ * approve the wrong folder (or the whole drive, when `C:\Program` does not
+ * exist and the parent is granted). This is best-effort — a command can still
+ * touch other files without naming them — and is only applied to QQ-driven
+ * sessions.
  */
 export function findOutsideCommandPaths(command: string, roots: string[]): string[] {
   const withoutUrls = command.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ");
   const isWindows = process.platform === "win32";
-  const pattern = isWindows
-    ? /(?:[A-Za-z]:\\|\\\\)[^\s"'`|<>&;()]{2,200}/g
-    : /(?:^|[\s("'`=])(\/[^\s"'`|<>&;()]{2,200})/g;
+  const tokens = collectPathTokens(withoutUrls, isWindows, 0);
   const outside: string[] = [];
   const seen = new Set<string>();
-  for (const match of withoutUrls.matchAll(pattern)) {
-    const token = (isWindows ? match[0] : match[1] ?? "").trim();
-    if (!token) continue;
+  for (const token of tokens) {
     try {
       const abs = path.resolve(token);
       if (!insideAnyRoot(roots, abs) && !seen.has(abs)) {

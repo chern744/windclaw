@@ -236,7 +236,7 @@ Windclaw can connect to a bot on the QQ open platform (q.qq.com) so the agent ca
 Access beyond the workspace is owner-gated:
 
 - QQ sessions work in the default workspace. When the agent needs a folder outside it — a file path, or a shell command naming one — it asks in the chat, and the **owner** replies `/approve` or `/deny`. Approval grants that directory for the rest of that QQ session (stored in the session file).
-- A shell command that names an outside path is blocked until approved; the scan is heuristic, so treat the QQ-connected machine as you would any exposed agent.
+- A shell command that names an outside path is blocked until approved; the scan is heuristic (quoted paths are kept whole, so `"C:\Program Files\App"` is approved as that folder rather than `C:\Program`), so treat the QQ-connected machine as you would any exposed agent.
 - If the agent asks a clarifying question (`ask_user`), the question appears in QQ and your next message in that chat becomes the answer.
 
 Caveats: plain text messages do not render markdown; replies are chunked to platform message limits; passive replies are tied to the triggering message and platform windows/quotas apply; the gateway requires an internet connection and the bot needs group-message permissions on the platform.

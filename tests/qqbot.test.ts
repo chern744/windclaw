@@ -38,6 +38,7 @@ import {
 import { findOutsideCommandPaths } from "../src/tools.ts";
 import {
   cancelElevationsForSession,
+  grantRootForPath,
   pendingElevationForSession,
   requestElevation,
   resolveElevation,
@@ -408,6 +409,36 @@ test("findOutsideCommandPaths flags absolute paths outside the roots", () => {
   if (process.platform === "win32") {
     assert.deepEqual(flags, [], "flags and URLs must not trigger elevation");
   }
+});
+
+test("findOutsideCommandPaths keeps quoted paths with spaces whole", () => {
+  if (process.platform !== "win32") {
+    assert.deepEqual(findOutsideCommandPaths("cat '/tmp/my dir/a.txt'", ["/work"]), ["/tmp/my dir/a.txt"]);
+    return;
+  }
+  const roots = ["C:\\work"];
+  // A quoted path is one argument. Approving it must ask for the folder the
+  // command names — never `C:\Program`, which would be the parent of a
+  // truncated token (and `C:\` when `C:\Program` does not exist).
+  const quoted = findOutsideCommandPaths('type "C:\\Program Files\\App\\notes.txt"', roots);
+  assert.deepEqual(quoted, ["C:\\Program Files\\App\\notes.txt"]);
+  assert.equal(grantRootForPath(quoted[0]!), "C:\\Program Files\\App");
+  assert.equal(
+    grantRootForPath(findOutsideCommandPaths('dir "C:\\Program Files"', roots)[0]!),
+    "C:\\Program Files",
+  );
+  // Single quotes and a whole quoted command string keep the same path.
+  assert.deepEqual(
+    findOutsideCommandPaths('powershell -Command "Get-ChildItem \'C:\\Program Files\'"', roots),
+    ["C:\\Program Files"],
+  );
+  // Several quoted paths in one command all surface.
+  assert.deepEqual(
+    findOutsideCommandPaths('copy "C:\\Program Files\\a.txt" "D:\\Other Place\\b.txt"', roots),
+    ["C:\\Program Files\\a.txt", "D:\\Other Place\\b.txt"],
+  );
+  // A quoted path inside the workspace still needs no approval.
+  assert.deepEqual(findOutsideCommandPaths('type "C:\\work\\a b.txt"', roots), []);
 });
 
 test("QqGateway identifies, tracks sequence, and resumes on reconnect", async () => {
