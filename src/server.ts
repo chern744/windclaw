@@ -323,6 +323,15 @@ function mergeQqbotSecrets(
       ? record.transcribeModel.trim().slice(0, 128)
       : existing?.transcribeModel;
   if (transcribeModel) merged.transcribeModel = transcribeModel;
+  const historyLimitRaw =
+    typeof record.historyLimit === "number" && Number.isFinite(record.historyLimit)
+      ? record.historyLimit
+      : typeof record.historyLimit === "string" && record.historyLimit.trim()
+        ? Number(record.historyLimit)
+        : existing?.historyLimit;
+  if (typeof historyLimitRaw === "number" && Number.isFinite(historyLimitRaw) && historyLimitRaw > 0) {
+    merged.historyLimit = Math.round(Math.min(500, Math.max(1, historyLimitRaw)));
+  }
   if (record.appSecret === null) {
     // Clear the saved secret.
   } else if (typeof record.appSecret === "string" && record.appSecret.trim()) {

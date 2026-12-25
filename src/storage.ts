@@ -147,6 +147,7 @@ export function normalizeAgentSettings(raw: {
   shellTimeoutSeconds?: unknown;
   systemIdentity?: unknown;
   systemPromptExtra?: unknown;
+  silentTag?: unknown;
 }): SessionAgentSettings {
   const timeout =
     typeof raw.shellTimeoutSeconds === "number" && Number.isFinite(raw.shellTimeoutSeconds)
@@ -158,6 +159,7 @@ export function normalizeAgentSettings(raw: {
     allowBrowser: raw.allowBrowser !== false,
     permissionMode: normalizePermissionMode(raw.permissionMode),
     shellTimeoutSeconds: timeout,
+    silentTag: raw.silentTag !== false,
   };
   const identity = typeof raw.systemIdentity === "string" ? raw.systemIdentity.trim() : "";
   if (identity) settings.systemIdentity = identity.slice(0, 2_000);

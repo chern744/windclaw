@@ -538,6 +538,7 @@ function cacheDom() {
   dom.qqbotOwner = $("qqbot-owner");
   dom.qqbotTranscribeProvider = $("qqbot-transcribe-provider");
   dom.qqbotTranscribeModel = $("qqbot-transcribe-model");
+  dom.qqbotHistoryLimit = $("qqbot-history-limit");
   dom.shellTimeout = $("shell-timeout");
   dom.systemIdentity = $("system-identity");
   dom.systemExtra = $("system-extra");
@@ -553,6 +554,7 @@ function cacheDom() {
   dom.chatAllowShell = $("chat-allow-shell");
   dom.chatAllowBrowser = $("chat-allow-browser");
   dom.chatPermissionMode = $("chat-permission-mode");
+  dom.chatSilentTag = $("chat-silent-tag");
   dom.chatShellTimeout = $("chat-shell-timeout");
   dom.chatSystemIdentity = $("chat-system-identity");
   dom.chatSystemExtra = $("chat-system-extra");
@@ -1756,6 +1758,8 @@ function buildSettingsDraft() {
       enabled: config?.qqbot?.enabled === true,
       transcribeProvider: config?.qqbot?.transcribeProvider ?? "",
       transcribeModel: config?.qqbot?.transcribeModel ?? "",
+      historyLimit:
+        typeof config?.qqbot?.historyLimit === "number" ? String(config.qqbot.historyLimit) : "",
       _clearSecret: false,
     },
   };
@@ -2026,6 +2030,7 @@ function renderAgentSettings() {
   dom.qqbotOwner.value = draft.qqbot.owner;
   dom.qqbotTranscribeProvider.value = draft.qqbot.transcribeProvider;
   dom.qqbotTranscribeModel.value = draft.qqbot.transcribeModel;
+  dom.qqbotHistoryLimit.value = draft.qqbot.historyLimit;
   renderQqbotSecretHint();
   dom.shellTimeout.value = String(draft.shellTimeoutSeconds);
   dom.systemIdentity.value = draft.systemIdentity;
@@ -2111,6 +2116,7 @@ function openWorkspaceDialog() {
   dom.chatAllowShell.checked = effective.allowShell;
   dom.chatAllowBrowser.checked = effective.allowBrowser;
   dom.chatPermissionMode.value = effective.permissionMode;
+  dom.chatSilentTag.checked = effective.silentTag;
   dom.chatShellTimeout.value = String(effective.shellTimeoutSeconds);
   dom.chatSystemIdentity.value = effective.systemIdentity;
   dom.chatSystemExtra.value = effective.systemPromptExtra;
@@ -2138,6 +2144,7 @@ function effectiveAgentSettings() {
     shellTimeoutSeconds: stored?.shellTimeoutSeconds ?? config.shellTimeoutSeconds ?? 600,
     systemIdentity: stored?.systemIdentity ?? config.systemIdentity ?? "",
     systemPromptExtra: stored?.systemPromptExtra ?? config.systemPromptExtra ?? "",
+    silentTag: stored ? stored.silentTag !== false : true,
   };
 }
 
@@ -2147,6 +2154,7 @@ function collectChatAgentSettings() {
     allowShell: dom.chatAllowShell.checked,
     allowBrowser: dom.chatAllowBrowser.checked,
     permissionMode: normalizePermissionMode(dom.chatPermissionMode.value),
+    silentTag: dom.chatSilentTag.checked,
     shellTimeoutSeconds: Math.min(
       3600,
       Math.max(10, Math.round(Number(dom.chatShellTimeout.value) || 600)),
@@ -2515,6 +2523,9 @@ function handleSettingsInput(event) {
   } else if (target.id === "qqbot-transcribe-model") {
     draft.qqbot.transcribeModel = target.value;
     markSettingsDirty();
+  } else if (target.id === "qqbot-history-limit") {
+    draft.qqbot.historyLimit = target.value;
+    markSettingsDirty();
   } else if (target.id === "qqbot-clear-secret") {
     draft.qqbot._clearSecret = true;
     dom.qqbotAppSecret.value = "";
@@ -2738,6 +2749,9 @@ async function saveSettings() {
           owner: draft.qqbot.owner.trim(),
           transcribeProvider: draft.qqbot.transcribeProvider.trim(),
           transcribeModel: draft.qqbot.transcribeModel.trim(),
+          historyLimit: draft.qqbot.historyLimit.trim()
+            ? Math.min(500, Math.max(1, Math.round(Number(draft.qqbot.historyLimit) || 40)))
+            : undefined,
           appSecret: draft.qqbot._clearSecret
             ? null
             : draft.qqbot.appSecret.trim() || undefined,

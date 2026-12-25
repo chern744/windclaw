@@ -229,6 +229,45 @@ export function chunkReply(text: string, max = MAX_REPLY_CHARS): string[] {
   return chunks;
 }
 
+/**
+ * The agent's reply as QQ markdown messages. A blank line starts a new
+ * message; the block structure inside one message (lists, quotes, headings)
+ * stays intact. A block too long for one message is cut at line boundaries.
+ */
+export function splitMarkdownReply(text: string, max = MAX_REPLY_CHARS): string[] {
+  return (text ?? "")
+    .replace(/\r\n/g, "\n")
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .flatMap((block) => chunkMarkdownBlock(block, max));
+}
+
+/** Cut one markdown block that is longer than a single QQ message. */
+function chunkMarkdownBlock(block: string, max: number): string[] {
+  if (block.length <= max) return [block];
+  const pieces: string[] = [];
+  let current = "";
+  for (const line of block.split("\n")) {
+    if (line.length > max) {
+      if (current) {
+        pieces.push(current);
+        current = "";
+      }
+      for (let index = 0; index < line.length; index += max) pieces.push(line.slice(index, index + max));
+      continue;
+    }
+    if (!current) current = line;
+    else if (current.length + 1 + line.length <= max) current += `\n${line}`;
+    else {
+      pieces.push(current);
+      current = line;
+    }
+  }
+  if (current) pieces.push(current);
+  return pieces;
+}
+
 /** chatKey → agent session mapping, persisted across restarts. */
 export class ChatSessionMap {
   private file: string;
@@ -350,7 +389,15 @@ async function qqRest(
     });
     if (response.ok) {
       const text = await response.text();
-      return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      const result = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      // Business errors ride HTTP 200 with a `code` field; treat them as
+      // failures so callers (markdown fallback, passive-reply retry) react.
+      const code = Number(result.code ?? 0);
+      if (Number.isFinite(code) && code !== 0) {
+        const detail = typeof result.message === "string" ? `: ${result.message}` : "";
+        throw new Error(`QQ API ${method} ${urlPath} → code ${code}${detail}`);
+      }
+      return result;
     }
     if (response.status === 401 && attempt === 0) {
       tokenManager.invalidate();
@@ -366,42 +413,70 @@ export interface QqReplyTarget {
   id: string;
 }
 
+/** One message on its way to QQ. */
+export interface OutgoingQqMessage {
+  content: string;
+  /** Send as a markdown message (`msg_type: 2`), falling back to plain text. */
+  markdown?: boolean;
+}
+
 async function sendReply(
   tokenManager: QqTokenManager,
   target: QqReplyTarget,
   text: string,
   msgId?: string,
   startSeq = 1,
+  messages: OutgoingQqMessage[] = chunkReply(text).map((content) => ({ content })),
 ): Promise<void> {
-  const chunks = chunkReply(text);
-  for (let index = 0; index < chunks.length; index += 1) {
-    const body: Record<string, unknown> = {
-      content: chunks[index]!,
-      msg_type: 0,
-      msg_seq: startSeq + index,
-    };
-    if (msgId) body.msg_id = msgId;
-    const url =
-      target.kind === "group"
-        ? `/v2/groups/${encodeURIComponent(target.id)}/messages`
-        : `/v2/users/${encodeURIComponent(target.id)}/messages`;
-    try {
-      await qqRest(tokenManager, "POST", url, body);
-    } catch (error) {
-      // The passive-reply window tied to msg_id may have expired; fall back
-      // to one active send before giving up.
-      if (msgId) {
-        await qqRest(tokenManager, "POST", url, {
-          content: chunks[index]!,
-          msg_type: 0,
-          msg_seq: startSeq + index,
-        });
-      } else {
-        throw error;
-      }
-    }
+  for (let index = 0; index < messages.length; index += 1) {
+    await postMessage(tokenManager, target, messages[index]!, msgId, startSeq + index);
     await sleep(REPLY_SPACING_MS);
   }
+}
+
+/**
+ * Send one QQ message. The candidate bodies cover the fallbacks in order: a
+ * markdown message (`msg_type: 2`) that QQ rejects — the bot lacks markdown
+ * permission, or the client is old — goes out as plain text, and a passive
+ * reply whose `msg_id` window expired is retried once without it.
+ */
+async function postMessage(
+  tokenManager: QqTokenManager,
+  target: QqReplyTarget,
+  message: OutgoingQqMessage,
+  msgId: string | undefined,
+  msgSeq: number,
+): Promise<void> {
+  const url =
+    target.kind === "group"
+      ? `/v2/groups/${encodeURIComponent(target.id)}/messages`
+      : `/v2/users/${encodeURIComponent(target.id)}/messages`;
+  const plain = (id?: string): Record<string, unknown> => ({
+    msg_type: 0,
+    content: message.content,
+    msg_seq: msgSeq,
+    ...(id ? { msg_id: id } : {}),
+  });
+  const markdown = (id?: string): Record<string, unknown> => ({
+    msg_type: 2,
+    markdown: { content: message.content },
+    msg_seq: msgSeq,
+    ...(id ? { msg_id: id } : {}),
+  });
+  const bodies: Record<string, unknown>[] = [];
+  if (message.markdown) bodies.push(markdown(msgId), plain(msgId));
+  else bodies.push(plain(msgId));
+  if (msgId) bodies.push(plain());
+  let lastError: unknown;
+  for (const body of bodies) {
+    try {
+      await qqRest(tokenManager, "POST", url, body);
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("QQ message send failed");
 }
 
 /* ---------- gateway ---------- */
@@ -683,6 +758,15 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_FILES_PER_TURN = 6;
 /** Cap on the transcript quoted into a turn note. */
 const MAX_TRANSCRIPT_CHARS = 4_000;
+/** Told to the agent so it can choose where its QQ messages break. */
+const QQ_REPLY_GUIDANCE =
+  "This is a QQ chat: your reply is rendered as QQ Markdown (headings, **bold**, _italic_, ~~strike~~, lists, > quotes, links, images from public URLs; no tables or HTML). A blank line starts a new QQ message — use it to send several messages in a row, and keep a list, quote or code block together in one block.";
+/** The `<silent>` reply key, and the per-turn reminder of it. */
+const SILENT_TAG = /<silent\s*\/?>/gi;
+const SILENT_TAG_TEST = /<silent\s*\/?>/i;
+const QQ_SILENT_HINT = "(Reply with <silent> alone if this message needs no answer from you.)";
+/** Removes the `<silent>` reminder so quote matching sees the sender's words. */
+const SILENT_HINT_BLOCK = /^\(Reply with <silent>[^\n]*\)\s*\n/;
 /** Whisper model used when the transcription provider is OpenAI-compatible. */
 const TRANSCRIBE_DEFAULT_MODEL = "whisper-1";
 
@@ -706,6 +790,8 @@ interface ChatInfo {
   quotedImages: QqAttachment[];
   /** Non-image attachments inside the quoted elements. */
   quotedFiles: QqAttachment[];
+  /** A buffer flush: buffered history is pushed without a new user message. */
+  flush?: boolean;
 }
 
 interface QqBotHooks {
@@ -747,8 +833,13 @@ function nextSeq(current: QqBotState, chatKey: string): number {
   return next;
 }
 
-async function sendChatReply(current: QqBotState, chat: ChatInfo, text: string): Promise<void> {
-  await sendReply(current.tokenManager, chat.target, text, chat.msgId, nextSeq(current, chat.key));
+async function sendChatReply(
+  current: QqBotState,
+  chat: ChatInfo,
+  text: string,
+  messages?: OutgoingQqMessage[],
+): Promise<void> {
+  await sendReply(current.tokenManager, chat.target, text, chat.msgId, nextSeq(current, chat.key), messages);
 }
 
 function chatKeyFor(kind: "group" | "c2c", id: string): string {
@@ -897,7 +988,8 @@ export async function handleDispatch(current: QqBotState, t: string, d: Record<s
   const ownFiles = own.files.filter((file) => !quotedUrls.has(file.url));
   const key = chatKeyFor(isGroup ? "group" : "c2c", chatId);
   // Group bots answer only when addressed. Unmentioned messages are never
-  // dropped: they become the history attached to the next @mention.
+  // dropped: they become the history attached to the next @mention — or a
+  // flush turn of their own once the buffer has filled up.
   if (isGroup && !addressed) {
     const buffered = recordHistory(current, key, {
       sender,
@@ -908,8 +1000,34 @@ export async function handleDispatch(current: QqBotState, t: string, d: Record<s
       files: ownFiles,
       mentions,
     });
+    const limit = historyLimit(current);
     current.log(
-      `history +1 (${buffered} buffered) sender=${senderName || "(no name)"} text=${text.length}ch mentions=${mentions.length} images=${ownImages.length} files=${ownFiles.length}`,
+      `history +1 (${buffered}/${limit} buffered) sender=${senderName || "(no name)"} text=${text.length}ch mentions=${mentions.length} images=${ownImages.length} files=${ownFiles.length}`,
+    );
+    if (buffered < limit) return;
+    if (current.busy.has(key)) {
+      current.log(`history flush deferred: ${key} is busy`);
+      return;
+    }
+    // The buffer is full: push it to the agent now instead of waiting for the
+    // next @mention. The agent decides whether to answer (or stay <silent>).
+    current.log(`history limit reached (${buffered}); pushing the buffered messages to the agent`);
+    await handleMessage(
+      current,
+      {
+        key,
+        target: { kind: "group", id: chatId },
+        msgId: String(d.id ?? ""),
+        sender: "",
+        senderName: "",
+        attachments: [],
+        files: [],
+        mentions: [],
+        quotedImages: [],
+        quotedFiles: [],
+        flush: true,
+      },
+      "",
     );
     return;
   }
@@ -1142,12 +1260,18 @@ function stripEmojiImages(text: string, images: QqAttachment[]): QqAttachment[] 
   return [];
 }
 
+/** Buffered unmentioned messages per chat: configurable, 40 by default. */
+function historyLimit(current: QqBotState): number {
+  return current.config.qqbot?.historyLimit ?? HISTORY_LIMIT;
+}
+
 /** Keep the last unmentioned messages, bounded by count and total length. */
 function recordHistory(current: QqBotState, key: string, entry: HistoryEntry): number {
   const list = current.history.get(key) ?? [];
   if (!entry.text && entry.images.length === 0 && entry.files.length === 0) return list.length;
   list.push(entry);
-  while (list.length > HISTORY_LIMIT) list.shift();
+  const limit = historyLimit(current);
+  while (list.length > limit) list.shift();
   let chars = list.reduce((total, item) => total + item.text.length, 0);
   while (list.length > 1 && chars > HISTORY_MAX_CHARS) chars -= list.shift()!.text.length;
   current.history.set(key, list);
@@ -1214,8 +1338,9 @@ function messageText(message: ChatMessage): string {
 /** The sender's own words: our attribution, history, and quote blocks removed. */
 function plainText(text: string): string {
   let value = text.trim();
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 5; i += 1) {
     const next = value
+      .replace(SILENT_HINT_BLOCK, "")
       .replace(HISTORY_BLOCK, "")
       .replace(QUOTE_BLOCK, "")
       .replace(ATTRIBUTION, "")
@@ -1510,8 +1635,9 @@ async function handleMessage(current: QqBotState, chat: ChatInfo, content: strin
   }
 
   // A mention may carry only a quote, an image, or a file; those still deserve
-  // a turn.
+  // a turn. A buffer flush carries no message of its own.
   if (
+    !chat.flush &&
     !text &&
     !chat.quotedText &&
     chat.quotedImages.length === 0 &&
@@ -1750,9 +1876,12 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   // Record the QQ message as the user turn, mirroring the web server, so the
   // session history carries the full conversation for later requests. The
   // sender's alias and QQ name ride along so the agent knows who it is
-  // talking to; the openid itself stays in the message metadata.
+  // talking to; the openid itself stays in the message metadata. When the
+  // <silent> key is enabled, the turn opens with a one-line reminder of it.
+  const silentEnabled = session.agentSettings?.silentTag !== false;
+  const silentHint = silentEnabled ? `${QQ_SILENT_HINT}\n` : "";
   const messageBody = render(text, chat.mentions);
-  const textWithNotes = `${historyBlock}${quotedBlock}${senderTag ? `${senderTag} ` : ""}${messageBody}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`;
+  const textWithNotes = `${silentHint}${historyBlock}${quotedBlock}${senderTag ? `${senderTag} ` : ""}${messageBody}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`;
   session.messages.push({
     id: randomId(8),
     role: "user",
@@ -1805,10 +1934,17 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
         systemPromptExtra: a.systemPromptExtra ?? config.systemPromptExtra,
       }
     : config;
+  // Tell the agent how its reply reaches QQ: one line, one message.
+  const qqConfig: AppConfig = {
+    ...effectiveConfig,
+    systemPromptExtra: [effectiveConfig.systemPromptExtra?.trim(), QQ_REPLY_GUIDANCE]
+      .filter(Boolean)
+      .join("\n\n"),
+  };
   try {
     await runAgent({
       session,
-      config: effectiveConfig,
+      config: qqConfig,
       provider,
       model,
       workspace,
@@ -1863,5 +1999,18 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
     current.log("turn aborted; skipping reply");
     return;
   }
-  await sendChatReply(current, chat, finalText || "(no reply)");
+  // `<silent>` as the whole reply ends the turn without sending anything, when
+  // the chat has the key enabled. The tag itself never reaches QQ.
+  const wantsSilent = SILENT_TAG_TEST.test(finalText);
+  const replyBody = finalText.replace(SILENT_TAG, "").trim();
+  if (wantsSilent && silentEnabled && !replyBody) {
+    current.log("turn ended with <silent>; no reply sent");
+    return;
+  }
+  // QQ renders markdown for group and C2C chats, so the reply goes out as
+  // `msg_type: 2` markdown messages (blank line = new message), with a plain
+  // text fallback inside `postMessage` if the bot or client rejects markdown.
+  const replyText = replyBody || "(no reply)";
+  const messages = splitMarkdownReply(replyText).map((content) => ({ content, markdown: true }));
+  await sendChatReply(current, chat, replyText, messages);
 }

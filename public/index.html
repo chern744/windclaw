@@ -215,6 +215,13 @@
               <input type="checkbox" id="chat-allow-browser" />
               <span>Allow browser automation</span>
             </label>
+            <label class="check-row">
+              <input type="checkbox" id="chat-silent-tag" />
+              <span>
+                Let the agent stay silent with <code>&lt;silent&gt;</code>
+                <span class="sub">— QQ chats: the turn ends without sending a message</span>
+              </span>
+            </label>
               <div class="field">
                 <label for="chat-permission-mode">Outside-workspace access</label>
                 <select id="chat-permission-mode">
@@ -493,6 +500,14 @@
                 <label for="qqbot-transcribe-model">Voice transcription model</label>
                 <input id="qqbot-transcribe-model" type="text" autocomplete="off" spellcheck="false" placeholder="whisper-1" />
                 <p class="hint">Defaults to whisper-1 for OpenAI-compatible providers; required for Google.</p>
+              </div>
+              <div class="field narrow">
+                <label for="qqbot-history-limit">Buffered history messages</label>
+                <input id="qqbot-history-limit" type="number" min="1" max="500" step="1" placeholder="40" />
+                <p class="hint">
+                  Unmentioned group messages kept per chat before they are pushed to the agent as a turn. Defaults
+                  to 40; the oldest messages drop out once the buffer is full.
+                </p>
               </div>
               <p class="hint">
                 Safety: QQ sessions share this machine. File and shell access outside the default workspace needs the

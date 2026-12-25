@@ -33,9 +33,11 @@ import {
   safeFileName,
   saveWorkspaceFile,
   senderLabel,
+  splitMarkdownReply,
   stripMention,
 } from "../src/qqbot.ts";
 import { findOutsideCommandPaths } from "../src/tools.ts";
+import { normalizeAgentSettings } from "../src/storage.ts";
 import {
   cancelElevationsForSession,
   grantRootForPath,
@@ -53,6 +55,11 @@ function listen(server: http.Server): Promise<number> {
       resolve((server.address() as { port: number }).port);
     });
   });
+}
+
+/** The text of a QQ send, whether it went out as markdown or plain text. */
+function sentContent(message: { body: { content?: string; markdown?: { content?: string } } }): string {
+  return message.body.markdown?.content ?? message.body.content ?? "";
 }
 
 test("QqTokenManager fetches, caches, and refreshes the access token", async () => {
@@ -356,6 +363,17 @@ test("chunkReply splits long text on paragraph boundaries", () => {
     chunkReply(hard, 450).map((chunk) => chunk.length <= 450),
     [true, true, true],
   );
+
+  // System notices keep their line breaks inside one message.
+  assert.deepEqual(chunkReply("first\nsecond"), ["first\nsecond"]);
+
+  // The agent's reply goes out as QQ markdown messages: a blank line starts a
+  // new message and a block (list, quote, code) stays together.
+  assert.deepEqual(splitMarkdownReply("第一条\n第二条\n\n第三条"), ["第一条\n第二条", "第三条"]);
+  assert.deepEqual(splitMarkdownReply("- a\n- b\n\n> quote"), ["- a\n- b", "> quote"]);
+  assert.deepEqual(splitMarkdownReply("  spaced  \n \n"), ["spaced"]);
+  assert.deepEqual(splitMarkdownReply(""), []);
+  assert.deepEqual(splitMarkdownReply("x".repeat(500), 450).map((message) => message.length), [450, 50]);
 });
 
 test("ChatSessionMap persists chat→session pairs across instances", () => {
@@ -490,7 +508,10 @@ test("QqGateway identifies, tracks sequence, and resumes on reconnect", async ()
 
 test("the bridge turns a QQ message into an agent turn over mocks", async () => {
   // --- mock QQ REST: token + group message sends ---
-  const sentMessages: Array<{ url: string; body: { content?: string; msg_seq?: number } }> = [];
+  const sentMessages: Array<{
+    url: string;
+    body: { content?: string; markdown?: { content?: string }; msg_type?: number; msg_seq?: number };
+  }> = [];
   const qqServer = http.createServer((req, res) => {
     let text = "";
     req.on("data", (chunk) => {
@@ -595,7 +616,9 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
     // Only the final reply is sent to the group endpoint (no ack).
     const sends = groupSend();
     assert.equal(sends.length, 1, `expected just the reply, got ${sends.length}`);
-    assert.equal(sends[0]!.body.content, "QQ reply done.");
+    // The agent's reply goes out as a QQ markdown message (msg_type 2).
+    assert.equal(sends[0]!.body.msg_type, 2);
+    assert.equal(sends[0]!.body.markdown?.content, "QQ reply done.");
     assert.equal(sends[0]!.body.msg_seq, 1);
 
     // The chat mapped to a fresh session with the default workspace.
@@ -1124,7 +1147,10 @@ test("the bridge turns a QQ message into an agent turn over mocks", async () => 
 
 test("a new QQ message interrupts the running turn instead of queueing", async () => {
   // --- mock QQ REST: token + group message sends ---
-  const sentMessages: Array<{ url: string; body: { content?: string; msg_seq?: number } }> = [];
+  const sentMessages: Array<{
+    url: string;
+    body: { content?: string; markdown?: { content?: string }; msg_type?: number; msg_seq?: number };
+  }> = [];
   const qqServer = http.createServer((req, res) => {
     let text = "";
     req.on("data", (chunk) => {
@@ -1239,8 +1265,8 @@ test("a new QQ message interrupts the running turn instead of queueing", async (
 
     const afterInterrupt = groupSend();
     assert.equal(afterInterrupt.length, 1, `expected one reply, got ${afterInterrupt.length}`);
-    assert.equal(afterInterrupt[0]?.body.content, "second reply done.");
-    assert.ok(!afterInterrupt.some((m) => /Still working/i.test(m.body.content ?? "")));
+    assert.equal(sentContent(afterInterrupt[0]!), "second reply done.");
+    assert.ok(!afterInterrupt.some((m) => /Still working/i.test(sentContent(m))));
 
     // /stop interrupts a running turn without starting a new one.
     const third = handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
@@ -1283,6 +1309,280 @@ test("a new QQ message interrupts the running turn instead of queueing", async (
     assert.ok(agentEventTypes.includes(`${mapped}:assistant`));
   } finally {
     process.env.WINDCLAW_HOME = previousHome;
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    fs.rmSync(home, { recursive: true, force: true });
+    qqServer.closeAllConnections();
+    providerServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+    await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+  }
+});
+
+test("a QQ reply goes out as markdown messages, with a plain text fallback", async () => {
+  const sentMessages: Array<{
+    url: string;
+    body: { content?: string; markdown?: { content?: string }; msg_type?: number; msg_seq?: number };
+  }> = [];
+  let rejectMarkdown = false;
+  const qqServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      const body = text ? (JSON.parse(text) as { msg_type?: number }) : {};
+      // A bot without markdown permission: QQ answers HTTP 200 with a code.
+      if (rejectMarkdown && body.msg_type === 2) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: 304036, message: "markdown is not allowed" }));
+        return;
+      }
+      sentMessages.push({ url: req.url ?? "", body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  const qqPort = await listen(qqServer);
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+
+  // The model answers with markdown, two blocks separated by a blank line.
+  const providerServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      const reply = "## 标题\n- 第一句\n- 第二句\n\n**第三句**";
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ id: "m", choices: [{ index: 0, delta: { content: reply } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  const providerPort = await listen(providerServer);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "windclaw-qq-lines-"));
+  const previousHome = process.env.WINDCLAW_HOME;
+  process.env.WINDCLAW_HOME = home;
+  try {
+    const config = normalizeConfig({
+      providers: [
+        {
+          id: "mock",
+          name: "Mock",
+          kind: "openai",
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "k",
+          models: ["mock-chat"],
+        },
+      ],
+      defaultProvider: "mock",
+      defaultModel: "mock-chat",
+      workspace: home,
+      qqbot: { appId: "app-1", appSecret: "sec", owner: "owner-openid", enabled: true },
+    });
+    const current = createQqBotState(config, () => {});
+    assert.ok(current);
+    const groupSend = () => sentMessages.filter((m) => m.url.includes("/v2/groups/chat1/messages"));
+
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-1",
+      group_openid: "chat1",
+      content: "@Windclaw say two things",
+      author: { member_openid: "someone" },
+    });
+    const replies = groupSend();
+    assert.deepEqual(
+      replies.map((m) => m.body.markdown?.content),
+      ["## 标题\n- 第一句\n- 第二句", "**第三句**"],
+      "each blank-line block is its own markdown message, list kept together",
+    );
+    assert.deepEqual(replies.map((m) => m.body.msg_type), [2, 2]);
+    assert.deepEqual(replies.map((m) => m.body.msg_seq), [1, 2]);
+    assert.ok(replies.every((m) => m.body.content === undefined), "no plain content alongside markdown");
+
+    // Without markdown permission the same blocks go out as plain text.
+    rejectMarkdown = true;
+    sentMessages.length = 0;
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-2",
+      group_openid: "chat1",
+      content: "@Windclaw say it again",
+      author: { member_openid: "someone" },
+    });
+    const fallback = groupSend();
+    assert.deepEqual(fallback.map((m) => m.body.msg_type), [0, 0]);
+    assert.deepEqual(
+      fallback.map((m) => m.body.content),
+      ["## 标题\n- 第一句\n- 第二句", "**第三句**"],
+      "the plain fallback carries the same text",
+    );
+    // msg_seq keeps counting per chat across replies (1, 2 then 2, 3).
+    assert.deepEqual(fallback.map((m) => m.body.msg_seq), [2, 3]);
+  } finally {
+    stopAllElevations();
+    if (previousHome === undefined) delete process.env.WINDCLAW_HOME;
+    else process.env.WINDCLAW_HOME = previousHome;
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    fs.rmSync(home, { recursive: true, force: true });
+    qqServer.closeAllConnections();
+    providerServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+    await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+  }
+});
+
+test("the <silent> key, the history limit, and the buffer flush", async () => {
+  const sentMessages: Array<{
+    url: string;
+    body: { content?: string; markdown?: { content?: string }; msg_seq?: number };
+  }> = [];
+  let nextReply = "ok";
+  const qqServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      sentMessages.push({ url: req.url ?? "", body: text ? JSON.parse(text) : {} });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  const qqPort = await listen(qqServer);
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+
+  const providerRequests: Array<Record<string, unknown>> = [];
+  const providerServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      providerRequests.push(text ? JSON.parse(text) : {});
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ id: "m", choices: [{ index: 0, delta: { content: nextReply } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  const providerPort = await listen(providerServer);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "windclaw-qq-silent-"));
+  const previousHome = process.env.WINDCLAW_HOME;
+  process.env.WINDCLAW_HOME = home;
+  try {
+    const config = normalizeConfig({
+      providers: [
+        {
+          id: "mock",
+          name: "Mock",
+          kind: "openai",
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "k",
+          models: ["mock-chat"],
+        },
+      ],
+      defaultProvider: "mock",
+      defaultModel: "mock-chat",
+      workspace: home,
+      qqbot: { appId: "app-1", appSecret: "sec", owner: "owner-openid", enabled: true, historyLimit: 2 },
+    });
+    const current = createQqBotState(config, () => {});
+    assert.ok(current);
+    const groupSend = () => sentMessages.filter((m) => m.url.includes("/v2/groups/chat1/messages"));
+    const lastUserText = () => {
+      const body = providerRequests.at(-1) as {
+        messages?: Array<{ role: string; content?: unknown }>;
+      };
+      const users = (body.messages ?? []).filter((m) => m.role === "user");
+      const content = users.at(-1)?.content;
+      if (Array.isArray(content)) {
+        return content.map((part) => String((part as { text?: unknown }).text ?? "")).join("\n");
+      }
+      return String(content ?? "");
+    };
+
+    // Every QQ turn opens with the <silent> reminder, and a <silent> reply
+    // ends the turn without sending anything to QQ.
+    nextReply = "<silent>";
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-1",
+      group_openid: "chat1",
+      content: "@Windclaw just noting this",
+      author: { member_openid: "someone" },
+    });
+    assert.match(
+      lastUserText(),
+      /^\(Reply with <silent> alone if this message needs no answer from you\.\)\n/,
+      "the silent reminder opens the QQ message",
+    );
+    assert.equal(groupSend().length, 0, "a <silent> reply sends nothing");
+    assert.equal(providerRequests.length, 1, "the turn still ran");
+
+    // Two unmentioned messages fill the buffer (historyLimit: 2) and are
+    // pushed to the agent as a turn of their own.
+    nextReply = "flushed";
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "u-1",
+      group_openid: "chat1",
+      content: "first",
+      author: { member_openid: "carol", username: "Carol" },
+      mentions: [],
+    });
+    assert.equal(providerRequests.length, 1, "a half-full buffer waits");
+    await handleDispatch(current, "GROUP_MESSAGE_CREATE", {
+      id: "u-2",
+      group_openid: "chat1",
+      content: "second",
+      author: { member_openid: "carol", username: "Carol" },
+      mentions: [],
+    });
+    assert.equal(providerRequests.length, 2, "the full buffer is pushed to the agent");
+    assert.match(
+      lastUserText(),
+      /\[History messages\]\n\[from QQ user 2 \(Carol\)\] first\n\[from QQ user 2 \(Carol\)\] second\n\[History messages end\]/,
+    );
+    assert.equal(groupSend().length, 1, "the flush turn's reply goes to the chat");
+    assert.equal(sentContent(groupSend()[0]!), "flushed");
+    assert.equal(current.history.get("g:chat1")?.length ?? 0, 0, "the flush consumed the buffer");
+
+    // Turning the key off in the chat settings stops the reminder and ignores
+    // <silent>.
+    const sessionId = current.mapping.get("g:chat1")!;
+    const session = current.sessions.get(sessionId)!;
+    session.agentSettings = normalizeAgentSettings({ silentTag: false });
+    current.sessions.save(session);
+    nextReply = "<silent>";
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-2",
+      group_openid: "chat1",
+      content: "@Windclaw are you there?",
+      author: { member_openid: "someone" },
+    });
+    assert.doesNotMatch(lastUserText(), /<silent> alone/, "no reminder when the key is off");
+    assert.equal(groupSend().length, 2, "without the key the turn still replies");
+    assert.equal(sentContent(groupSend()[1]!), "(no reply)", "the tag itself never reaches QQ");
+  } finally {
+    stopAllElevations();
+    if (previousHome === undefined) delete process.env.WINDCLAW_HOME;
+    else process.env.WINDCLAW_HOME = previousHome;
     delete process.env.QQ_TOKEN_URL;
     delete process.env.QQ_API_BASE;
     fs.rmSync(home, { recursive: true, force: true });

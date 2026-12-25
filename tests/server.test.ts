@@ -1016,6 +1016,25 @@ test("server integration", async (t) => {
       assert.equal(keepTranscribe.body.config.qqbot.transcribeProvider, "openrouter");
       assert.equal(keepTranscribe.body.config.qqbot.transcribeModel, "openai/whisper-large-v3");
       assert.equal(keepTranscribe.body.config.qqbot.hasSecret, false);
+
+      // The buffered-history limit round-trips, clamps, and survives a save
+      // that omits it.
+      const limited = await api<{ config: { qqbot: { historyLimit?: number } } }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", owner: "owner-openid", enabled: false, historyLimit: 12 } },
+      });
+      assert.equal(limited.status, 200);
+      assert.equal(limited.body.config.qqbot.historyLimit, 12);
+      const keepLimit = await api<{ config: { qqbot: { historyLimit?: number } } }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", owner: "owner-openid", enabled: false } },
+      });
+      assert.equal(keepLimit.body.config.qqbot.historyLimit, 12);
+      const clampedLimit = await api<{ config: { qqbot: { historyLimit?: number } } }>(base, "/api/settings", {
+        method: "POST",
+        body: { qqbot: { appId: "123456789", owner: "owner-openid", enabled: false, historyLimit: 9999 } },
+      });
+      assert.equal(clampedLimit.body.config.qqbot.historyLimit, 500);
     });
 
     await t.test("fs list serves the in-web folder picker", async () => {
@@ -1248,20 +1267,25 @@ test("server integration", async (t) => {
       assert.match(chatSessionId, /^[a-f0-9]{16}$/);
       const stored = JSON.parse(
         fs.readFileSync(path.join(home, "sessions", `${chatSessionId}.json`), "utf8"),
-      ) as { agentSettings?: { allowShell: boolean; shellTimeoutSeconds: number } };
+      ) as { agentSettings?: { allowShell: boolean; shellTimeoutSeconds: number; silentTag?: boolean } };
       assert.equal(stored.agentSettings?.allowShell, false);
       assert.equal(stored.agentSettings?.shellTimeoutSeconds, 3600, "timeout clamped");
+      assert.equal(stored.agentSettings?.silentTag, true, "the <silent> key is on by default");
 
-      // PATCH the same session: overrides apply and clamp.
+      // PATCH the same session: overrides apply and clamp, and the <silent>
+      // key can be turned off per chat.
       const patched = await api<{
-        session: { agentSettings: { allowWrite: boolean; shellTimeoutSeconds: number } | null };
+        session: {
+          agentSettings: { allowWrite: boolean; shellTimeoutSeconds: number; silentTag?: boolean } | null;
+        };
       }>(base, `/api/sessions/${encodeURIComponent(chatSessionId)}`, {
         method: "PATCH",
-        body: { agentSettings: { allowWrite: false, shellTimeoutSeconds: 5 } },
+        body: { agentSettings: { allowWrite: false, shellTimeoutSeconds: 5, silentTag: false } },
       });
       assert.equal(patched.status, 200);
       assert.equal(patched.body.session.agentSettings?.allowWrite, false);
       assert.equal(patched.body.session.agentSettings?.shellTimeoutSeconds, 10);
+      assert.equal(patched.body.session.agentSettings?.silentTag, false);
 
       // null clears the overrides: the session follows the globals again.
       const cleared = await api<{ session: { agentSettings?: unknown } }>(

@@ -77,6 +77,7 @@ export interface ConfigSummary {
     enabled: boolean;
     transcribeProvider?: string;
     transcribeModel?: string;
+    historyLimit?: number;
   };
 }
 
@@ -440,16 +441,24 @@ export function normalizeConfig(raw: unknown): AppConfig {
     const owner = asString(qqbotRecord.owner).trim().slice(0, 128);
     const transcribeProvider = asString(qqbotRecord.transcribeProvider).trim().slice(0, 64);
     const transcribeModel = asString(qqbotRecord.transcribeModel).trim().slice(0, 128);
+    const historyLimitRaw = Number(qqbotRecord.historyLimit);
+    const historyLimit =
+      Number.isFinite(historyLimitRaw) && historyLimitRaw > 0
+        ? Math.round(clamp(historyLimitRaw, 1, 500))
+        : 0;
     const qqbot: QqBotConfig = { appId };
     if (appSecret) qqbot.appSecret = appSecret;
     if (owner) qqbot.owner = owner;
     if (transcribeProvider) qqbot.transcribeProvider = transcribeProvider;
     if (transcribeModel) qqbot.transcribeModel = transcribeModel;
+    if (historyLimit) qqbot.historyLimit = historyLimit;
     qqbot.enabled =
       typeof qqbotRecord.enabled === "boolean"
         ? qqbotRecord.enabled
         : Boolean(appId && appSecret);
-    if (appId || appSecret || owner || transcribeProvider || transcribeModel) config.qqbot = qqbot;
+    if (appId || appSecret || owner || transcribeProvider || transcribeModel || historyLimit) {
+      config.qqbot = qqbot;
+    }
   }
   return config;
 }
@@ -583,6 +592,7 @@ export function summarizeConfig(config: AppConfig): ConfigSummary {
     };
     if (config.qqbot.transcribeProvider) summary.qqbot.transcribeProvider = config.qqbot.transcribeProvider;
     if (config.qqbot.transcribeModel) summary.qqbot.transcribeModel = config.qqbot.transcribeModel;
+    if (config.qqbot.historyLimit) summary.qqbot.historyLimit = config.qqbot.historyLimit;
     if (secret) summary.qqbot.secretHint = secret.length <= 8 ? "saved" : `…${secret.slice(-4)}`;
   }
   return summary;

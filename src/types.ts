@@ -40,6 +40,11 @@ export interface QqBotConfig {
   transcribeProvider?: string;
   /** Transcription model id (defaults to `whisper-1` for OpenAI-compatible providers). */
   transcribeModel?: string;
+  /**
+   * Unmentioned group messages kept per chat before the buffer is pushed to
+   * the agent as a turn. Defaults to 40.
+   */
+  historyLimit?: number;
 }
 
 /**
@@ -181,6 +186,11 @@ export interface SessionAgentSettings {
   shellTimeoutSeconds: number;
   systemIdentity?: string;
   systemPromptExtra?: string;
+  /**
+   * Let the agent end a QQ turn with `<silent>` instead of replying. On by
+   * default; each chat can turn it off.
+   */
+  silentTag: boolean;
 }
 
 export interface StoredSession {
