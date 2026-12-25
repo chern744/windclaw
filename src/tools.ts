@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { MediaStore } from "./storage.ts";
+import { FileStore, type MediaStore } from "./storage.ts";
 import { fetchReadablePage, runWebSearch } from "./search.ts";
 import { runShellCommand } from "./shell.ts";
 import { answerAsk, cancelAsk, createAsk } from "./asks.ts";
@@ -15,8 +15,15 @@ import {
   waitForBackgroundJob,
 } from "./background.ts";
 import { assertHttpUrl, snapshotMaxChars, withBrowser } from "./browser.ts";
-import { formatBytes, formatCount, isProbablyText, randomId, truncate } from "./util.ts";
-import type { ImageRef, SearchConfig, ToolSpec } from "./types.ts";
+import { errorMessage, formatBytes, formatCount, isProbablyText, randomId, truncate } from "./util.ts";
+import type {
+  FileDelivery,
+  FileDeliveryResult,
+  FileRef,
+  ImageRef,
+  SearchConfig,
+  ToolSpec,
+} from "./types.ts";
 
 export interface ToolDeps {
   workspace: string;
@@ -30,6 +37,17 @@ export interface ToolDeps {
   supportsImages: boolean;
   search: SearchConfig;
   media: MediaStore;
+  /**
+   * Where files the agent sends are kept so the response can show them and
+   * the server can serve the download. Defaults to the `files` folder next to
+   * the media store.
+   */
+  files?: FileStore;
+  /**
+   * Upload a sent file to the chat surface the turn belongs to (QQ). Absent in
+   * web sessions, where the download card is the whole delivery.
+   */
+  deliverFile?: FileDelivery;
   /** Additional directories a session was granted access to (QQ elevation). */
   extraRoots?: string[];
   /**
@@ -63,6 +81,8 @@ export interface ToolOutcome {
   isError?: boolean;
   summary?: string;
   images?: ImageRef[];
+  /** Files sent for display (the `send_file` tool), shown as download cards. */
+  files?: FileRef[];
 }
 
 export interface ToolDef extends ToolSpec {
@@ -88,6 +108,8 @@ const SKIP_DIRS = new Set([
 const MAX_READ_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_TOOL_CHARS = 60_000;
+/** Largest file `send_file` will read, keep, and hand to the chat. */
+export const MAX_SEND_FILE_BYTES = 50 * 1024 * 1024;
 
 function isSkippedDir(name: string): boolean {
   return SKIP_DIRS.has(process.platform === "win32" ? name.toLowerCase() : name);
@@ -428,6 +450,9 @@ async function readTextFile(abs: string): Promise<{ text: string; buffer: Buffer
 
 export function createTools(deps: ToolDeps): ToolDef[] {
   const resolvePath = makeResolver(deps.workspace, deps.extraRoots ?? []);
+  // Sending keeps a copy under the file store; callers that do not configure
+  // one (tests, embeddings) get the `files` folder beside the media store.
+  const fileStore = deps.files ?? new FileStore(path.resolve(deps.media.dir, "..", "files"));
   const tools: ToolDef[] = [];
 
   tools.push({
@@ -758,6 +783,66 @@ export function createTools(deps: ToolDeps): ToolDef[] {
       return {
         content: `${results.join("\n")}${capped ? `\n… [stopped after ${maxResults} matches]` : ""}`,
         summary: `${formatCount(results.length)} match${results.length === 1 ? "" : "es"}`,
+      };
+    },
+  });
+
+  tools.push({
+    ...spec(
+      "send_file",
+      "Send a file from the workspace to the user: it is shown as a downloadable file card in the response, and in a QQ chat the file itself is uploaded and sent to the chat. Use it to deliver reports, archives, images, or any other file you have produced or found.",
+      {
+        path: { type: "string", description: "Path relative to the workspace root." },
+        name: {
+          type: "string",
+          description: "File name shown to the user and used for the download. Defaults to the file's own name.",
+        },
+      },
+      ["path"],
+    ),
+    async run(args, context) {
+      const resolved = resolvePath(stringArg(args, "path"));
+      await ensureAccess(resolved, context, "send a file outside the workspace");
+      const { abs, relative } = resolved;
+      const stat = await fsp.stat(abs);
+      if (!stat.isFile()) {
+        throw new Error(`${relative} is not a file. Use ls to find the file you mean.`);
+      }
+      if (stat.size === 0) throw new Error(`${relative} is empty; there is nothing to send.`);
+      if (stat.size > MAX_SEND_FILE_BYTES) {
+        throw new Error(
+          `File is ${formatBytes(stat.size)}; the send limit is ${formatBytes(MAX_SEND_FILE_BYTES)}.`,
+        );
+      }
+      const buffer = await fsp.readFile(abs);
+      const requestedName = stringArg(args, "name", "").trim();
+      const file = fileStore.save(buffer, requestedName || path.basename(abs));
+      const label = `${file.name} (${formatBytes(file.size)})`;
+      // The file itself rides along in `files`; the text tells the model what
+      // happened, including whether a QQ chat accepted the upload.
+      const lines = [`Sent ${label} from ${relative}.`];
+      let isError = false;
+      if (deps.deliverFile) {
+        let delivery: FileDeliveryResult;
+        try {
+          delivery = await deps.deliverFile(file, buffer);
+        } catch (error) {
+          delivery = { ok: false, detail: errorMessage(error) };
+        }
+        if (delivery.ok) {
+          lines.push("The file was uploaded and sent to the chat as a file message.");
+        } else {
+          isError = true;
+          lines.push(
+            `The chat could not take the file: ${delivery.detail || "the upload failed"}. The file card is still in the conversation; tell the user what happened.`,
+          );
+        }
+      }
+      return {
+        content: lines.join("\n"),
+        files: [file],
+        ...(isError ? { isError: true } : {}),
+        summary: `${file.name} · ${formatBytes(file.size)}`,
       };
     },
   });
@@ -1370,6 +1455,11 @@ export function summarizeToolInput(name: string, args: unknown): string {
     case "write":
     case "edit":
       return filePath ? `${name} ${filePath}` : name;
+    case "send_file": {
+      const asName = typeof record.name === "string" ? record.name.trim() : "";
+      if (!filePath) return "send file";
+      return asName && asName !== path.basename(filePath) ? `send ${filePath} as ${asName}` : `send ${filePath}`;
+    }
     case "ls":
       return `ls ${filePath ?? "."}`;
     case "grep":

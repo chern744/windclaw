@@ -21,12 +21,13 @@
  * QQ's own emoji arrive as `<faceType=…,ext="base64">` text; `renderFaces`
  * decodes them to their `[description]` form before the agent sees them.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { randomId, sleep, truncate } from "./util.ts";
+import { formatBytes, randomId, sleep, truncate } from "./util.ts";
 import { resolveApiKey, resolveBaseUrl, windclawHome } from "./config.ts";
 import { runAgent, type AgentEvent } from "./agent.ts";
-import { MediaStore, SessionStore, titleFromText } from "./storage.ts";
+import { FileStore, MediaStore, SessionStore, titleFromText } from "./storage.ts";
 import { answerAsk } from "./asks.ts";
 import {
   cancelElevationsForSession,
@@ -421,6 +422,11 @@ export interface OutgoingQqMessage {
   plain?: string;
   /** Send as a markdown message (`msg_type: 2`), falling back to plain text. */
   markdown?: boolean;
+  /**
+   * A file uploaded through QQ's rich-media API (`file_info`): the message
+   * goes out as a file message (`msg_type: 7`) and carries no text.
+   */
+  fileInfo?: string;
 }
 
 async function sendReply(
@@ -437,6 +443,13 @@ async function sendReply(
   }
 }
 
+/** `/v2/groups/{openid}` or `/v2/users/{openid}` for a chat. */
+function chatPath(target: QqReplyTarget): string {
+  return target.kind === "group"
+    ? `/v2/groups/${encodeURIComponent(target.id)}`
+    : `/v2/users/${encodeURIComponent(target.id)}`;
+}
+
 /**
  * Send one QQ message. The candidate bodies cover the fallbacks in order: a
  * markdown message (`msg_type: 2`) that QQ rejects — the bot lacks markdown
@@ -450,10 +463,7 @@ async function postMessage(
   msgId: string | undefined,
   msgSeq: number,
 ): Promise<void> {
-  const url =
-    target.kind === "group"
-      ? `/v2/groups/${encodeURIComponent(target.id)}/messages`
-      : `/v2/users/${encodeURIComponent(target.id)}/messages`;
+  const url = `${chatPath(target)}/messages`;
   const plain = (id?: string): Record<string, unknown> => ({
     msg_type: 0,
     content: message.plain ?? message.content,
@@ -466,10 +476,17 @@ async function postMessage(
     msg_seq: msgSeq,
     ...(id ? { msg_id: id } : {}),
   });
+  const media = (id?: string): Record<string, unknown> => ({
+    msg_type: 7,
+    media: { file_info: message.fileInfo },
+    msg_seq: msgSeq,
+    ...(id ? { msg_id: id } : {}),
+  });
   const bodies: Record<string, unknown>[] = [];
-  if (message.markdown) bodies.push(markdown(msgId), plain(msgId));
+  if (message.fileInfo) bodies.push(media(msgId));
+  else if (message.markdown) bodies.push(markdown(msgId), plain(msgId));
   else bodies.push(plain(msgId));
-  if (msgId) bodies.push(plain());
+  if (msgId) bodies.push(message.fileInfo ? media() : plain());
   let lastError: unknown;
   for (const body of bodies) {
     try {
@@ -480,6 +497,96 @@ async function postMessage(
     }
   }
   throw lastError instanceof Error ? lastError : new Error("QQ message send failed");
+}
+
+/* ---------- rich media: sending files ---------- */
+
+/** QQ's `file_type` for a plain document (1 image, 2 video, 3 voice, 4 file). */
+const QQ_FILE_TYPE_FILE = 4;
+/** QQ's hard per-file limit on the rich-media upload endpoints. */
+const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+/** Bytes QQ hashes for the instant-upload check (`md5_10m`). */
+const UPLOAD_MD5_10M_BYTES = 10_024_832;
+
+interface QqUploadPart {
+  index: number;
+  presigned_url: string;
+  block_size?: string | number;
+}
+
+function md5Hex(data: Buffer): string {
+  return createHash("md5").update(data).digest("hex");
+}
+
+/**
+ * Upload a file to QQ's rich-media store and return the `file_info` a file
+ * message carries. Local files take QQ's recommended chunked path: prepare the
+ * task (with the checksums QQ asks for), PUT every part to its pre-signed
+ * object-storage URL, confirm each part, then merge the upload under the
+ * file's own name. The upload itself is not the message — a file message
+ * (`msg_type: 7`) with the returned `file_info` delivers it.
+ */
+export async function uploadQqFile(
+  tokenManager: QqTokenManager,
+  target: QqReplyTarget,
+  name: string,
+  buffer: Buffer,
+): Promise<string> {
+  if (buffer.length === 0) throw new Error("the file is empty");
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    throw new Error(`the file is ${formatBytes(buffer.length)}; QQ accepts up to ${formatBytes(MAX_UPLOAD_BYTES)}`);
+  }
+  const base = chatPath(target);
+  const prepared = await qqRest(tokenManager, "POST", `${base}/upload_prepare`, {
+    file_type: QQ_FILE_TYPE_FILE,
+    file_name: name,
+    file_size: String(buffer.length),
+    md5: md5Hex(buffer),
+    sha1: createHash("sha1").update(buffer).digest("hex"),
+    md5_10m: md5Hex(buffer.subarray(0, UPLOAD_MD5_10M_BYTES)),
+  });
+  const uploadId = typeof prepared.upload_id === "string" ? prepared.upload_id : "";
+  if (!uploadId) throw new Error("QQ returned no upload id.");
+  // QQ already holding these bytes (instant upload) sends no parts.
+  const parts = Array.isArray(prepared.parts) ? (prepared.parts as QqUploadPart[]) : [];
+  const fallbackSize = Number(prepared.block_size) > 0 ? Number(prepared.block_size) : buffer.length;
+  let offset = 0;
+  for (const part of parts) {
+    const size = Number(part.block_size) > 0 ? Number(part.block_size) : fallbackSize;
+    const chunk = buffer.subarray(offset, offset + size);
+    if (chunk.length === 0) break;
+    offset += chunk.length;
+    const url = typeof part.presigned_url === "string" ? part.presigned_url : "";
+    if (!url) throw new Error(`QQ returned upload part ${part.index} without a URL.`);
+    // The pre-signed URL belongs to object storage, not the QQ API: the PUT
+    // carries the bytes only — no bot authorization header.
+    const response = await fetch(url, {
+      method: "PUT",
+      body: new Uint8Array(chunk),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok) {
+      throw new Error(`QQ upload part ${part.index} failed (HTTP ${response.status})`);
+    }
+    await qqRest(tokenManager, "POST", `${base}/upload_part_finish`, {
+      upload_id: uploadId,
+      part_index: part.index,
+      block_size: String(chunk.length),
+      md5: md5Hex(chunk),
+    });
+  }
+  if (parts.length > 0 && offset < buffer.length) {
+    throw new Error("QQ's upload parts did not cover the whole file.");
+  }
+  const merged = await qqRest(tokenManager, "POST", `${base}/files`, {
+    file_type: QQ_FILE_TYPE_FILE,
+    file_name: name,
+    upload_id: uploadId,
+    srv_send_msg: false,
+  });
+  const fileInfo = typeof merged.file_info === "string" ? merged.file_info : "";
+  if (!fileInfo) throw new Error("QQ returned no file_info for the upload.");
+  return fileInfo;
 }
 
 /* ---------- gateway ---------- */
@@ -763,7 +870,7 @@ const MAX_FILES_PER_TURN = 6;
 const MAX_TRANSCRIPT_CHARS = 4_000;
 /** Told to the agent so it can choose where its QQ messages break. */
 const QQ_REPLY_GUIDANCE =
-  "This is a QQ chat: your reply is rendered as QQ Markdown (headings, **bold**, _italic_, ~~strike~~, lists, > quotes, links, images from public URLs; no tables or HTML). A blank line starts a new QQ message — use it to send several messages in a row, and keep a list, quote or code block together in one block. To @mention a member, write @user1, @user2 … using the user numbers shown in the conversation (e.g. [from QQ user 2 (小红)]); it is sent as a real QQ mention.";
+  "This is a QQ chat: your reply is rendered as QQ Markdown (headings, **bold**, _italic_, ~~strike~~, lists, > quotes, links, images from public URLs; no tables or HTML). A blank line starts a new QQ message — use it to send several messages in a row, and keep a list, quote or code block together in one block. To @mention a member, write @user1, @user2 … using the user numbers shown in the conversation (e.g. [from QQ user 2 (小红)]); it is sent as a real QQ mention. To deliver a file, call send_file: it is uploaded and sent to the chat as a QQ file message, and the tool result says whether the upload worked.";
 /** The `<silent>` reply key, and the per-turn reminder of it. */
 const SILENT_TAG = /<silent\s*\/?>/gi;
 const SILENT_TAG_TEST = /<silent\s*\/?>/i;
@@ -843,6 +950,8 @@ interface QqBotState {
   tokenManager: QqTokenManager;
   sessions: SessionStore;
   media: MediaStore;
+  /** Files the agent sent with `send_file`, kept for the session's tool cards. */
+  files: FileStore;
   mapping: ChatSessionMap;
   busy: Set<string>;
   pendingAsk: Map<string, string>;
@@ -877,6 +986,27 @@ async function sendChatReply(
   await sendReply(current.tokenManager, chat.target, text, chat.msgId, nextSeq(current, chat.key), messages);
 }
 
+/**
+ * Upload a file the agent sent (`send_file`) and post it to the chat as a QQ
+ * file message. Each file is its own message, so it takes a fresh `msg_seq`.
+ */
+async function sendChatFile(
+  current: QqBotState,
+  chat: ChatInfo,
+  name: string,
+  buffer: Buffer,
+): Promise<void> {
+  const fileInfo = await uploadQqFile(current.tokenManager, chat.target, name, buffer);
+  await postMessage(
+    current.tokenManager,
+    chat.target,
+    { content: "", fileInfo },
+    chat.msgId,
+    nextSeq(current, chat.key),
+  );
+  await sleep(REPLY_SPACING_MS);
+}
+
 function chatKeyFor(kind: "group" | "c2c", id: string): string {
   return kind === "group" ? `g:${id}` : `c:${id}`;
 }
@@ -894,6 +1024,7 @@ export function createQqBotState(
     tokenManager: new QqTokenManager(qqbot.appId, qqbot.appSecret),
     sessions: new SessionStore(path.join(windclawHome(), "sessions")),
     media: new MediaStore(path.join(windclawHome(), "media")),
+    files: new FileStore(path.join(windclawHome(), "files")),
     mapping: new ChatSessionMap(windclawHome()),
     busy: new Set(),
     pendingAsk: new Map(),
@@ -1986,6 +2117,19 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
       readOnly: false,
       sessions: current.sessions,
       media: current.media,
+      files: current.files,
+      // A file the agent sends with `send_file` is uploaded to QQ and posted
+      // to the chat; the tool reports the outcome back to the agent.
+      deliverFile: async (file, buffer) => {
+        try {
+          await sendChatFile(current, chat, file.name, buffer);
+          return { ok: true };
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          current.log(`file send failed: ${detail}`);
+          return { ok: false, detail };
+        }
+      },
       emit,
       signal: controller.signal,
       // "Always deny" also closes roots approved earlier in the session.

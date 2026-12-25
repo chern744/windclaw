@@ -26,6 +26,7 @@ import { startQqBot, stopQqBot, stopQqBotTurn } from "./qqbot.ts";
 import { visionEnabled } from "./providers/index.ts";
 import { runWebSearch } from "./search.ts";
 import {
+  FileStore,
   imageExtension,
   MediaStore,
   SessionStore,
@@ -441,8 +442,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const readOnly = options.readOnly === true;
   const home = windclawHome();
   const media = new MediaStore(path.join(home, "media"));
+  const files = new FileStore(path.join(home, "files"));
   const sessions = new SessionStore(path.join(home, "sessions"));
   media.ensure();
+  files.ensure();
   sessions.ensure();
   let config = loadConfig();
   const version = packageVersion();
@@ -980,6 +983,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
             content: event.content,
             display: event.display,
             images: event.images,
+            files: event.files,
             streaming: event.streaming,
           });
           break;
@@ -1047,6 +1051,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           readOnly,
           sessions,
           media,
+          files,
           emit,
           signal: controller.signal,
           onElevation,
@@ -1249,6 +1254,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         res.end(buffer);
       } catch {
         sendJson(res, 404, { error: "Image not found." });
+      }
+      return;
+    }
+
+    // Files the agent sent with `send_file`. They go out as downloads under a
+    // plain byte type: an HTML or SVG artifact rendered inline from this
+    // origin would run script with the app's privileges. The card's
+    // `download="name"` supplies the browser's file name.
+    const fileMatch = /^\/api\/files\/([a-z0-9]{32}(?:\.[a-z0-9]{1,12})?)$/.exec(pathname);
+    if (fileMatch && method === "GET") {
+      try {
+        const { buffer } = files.read(fileMatch[1]!);
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/octet-stream",
+          "Content-Length": buffer.length,
+          "Content-Disposition": "attachment",
+          "Cache-Control": "private, max-age=31536000, immutable",
+        });
+        res.end(buffer);
+      } catch {
+        sendJson(res, 404, { error: "File not found." });
       }
       return;
     }

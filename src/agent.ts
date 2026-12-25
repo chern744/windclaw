@@ -16,10 +16,12 @@ import {
   isAbortError,
   randomId,
 } from "./util.ts";
-import type { SessionStore, MediaStore } from "./storage.ts";
+import type { SessionStore, MediaStore, FileStore } from "./storage.ts";
 import type {
   AppConfig,
   ChatMessage,
+  FileDelivery,
+  FileRef,
   ImageRef,
   MessagePart,
   ProviderConfig,
@@ -72,6 +74,7 @@ export type AgentEvent =
       content: string;
       display?: string;
       images?: ImageRef[];
+      files?: FileRef[];
       streaming?: boolean;
     }
   | { type: "tool_output"; callId: string; name: string; chunk: string }
@@ -88,6 +91,13 @@ export interface RunAgentOptions {
   readOnly: boolean;
   sessions: SessionStore;
   media: MediaStore;
+  /** Store for files the agent sends for display; defaults beside the media store. */
+  files?: FileStore;
+  /**
+   * Upload a file the agent sent to the chat surface this turn belongs to
+   * (QQ). Absent for web turns, where the download card is the delivery.
+   */
+  deliverFile?: FileDelivery;
   emit: (event: AgentEvent) => void;
   signal: AbortSignal;
   /** Extra directories granted for this session (QQ elevation). */
@@ -212,6 +222,11 @@ function buildSystemPrompt(options: RunAgentOptions, toolNames: string[], native
   if (!writeAllowed) {
     lines.push("- File writes are disabled; do not claim to have changed files.");
   }
+  if (toolNames.includes("send_file")) {
+    lines.push(
+      "- Use send_file to hand the user a file from the workspace: it appears as a download card in the response, and in a QQ chat the file itself is uploaded and sent to the chat.",
+    );
+  }
   if (toolNames.includes("rename_session")) {
     lines.push(
       "- Call rename_session as soon as the conversation's topic is clear — typically right after your first reply — with a short, topic-specific title (a few words, at most 52 characters). Call it again if the topic changes.",
@@ -269,6 +284,8 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     supportsImages: supportsVision,
     search: config.search,
     media: options.media,
+    ...(options.files ? { files: options.files } : {}),
+    ...(options.deliverFile ? { deliverFile: options.deliverFile } : {}),
     extraRoots: options.extraRoots,
     renameSession: options.renameSession,
   });
@@ -623,6 +640,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
       let isError = false;
       let summary: string | undefined;
       let images: ImageRef[] | undefined;
+      let files: FileRef[] | undefined;
 
       if (signal.aborted) {
         content = "The user stopped the run before this tool finished.";
@@ -670,6 +688,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
             isError = outcome.isError === true;
             summary = outcome.summary;
             images = outcome.images;
+            files = outcome.files;
           } catch (error) {
             if (signal.aborted || isAbortError(error)) {
               content = "The user stopped the run before this tool finished.";
@@ -697,6 +716,9 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         resultPart.images = images;
         content += images.map((image) => `\n[Attached image ${image.mediaId}]`).join("");
       }
+      // Files are display-only for the web UI; the tool's text already tells
+      // the model what was sent, so nothing is appended to the content.
+      if (files && files.length > 0) resultPart.files = files;
       const toolMessage: ChatMessage = {
         id: randomId(8),
         role: "tool",
@@ -714,6 +736,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
         content,
         ...(display ? { display } : {}),
         ...(images ? { images } : {}),
+        ...(files ? { files } : {}),
         ...(streaming ? { streaming } : {}),
       });
       emit({ type: "tool_message", message: toolMessage });

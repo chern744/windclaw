@@ -60,6 +60,8 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path d="M3.5 12h17M12 3.5c2.5 2.6 3.7 5.5 3.7 8.5s-1.2 5.9-3.7 8.5c-2.5-2.6-3.7-5.5-3.7-8.5S9.5 6.1 12 3.5z" /></svg>',
   file:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h7l5 5V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20z" /><path d="M13 3.5V9h5" /></svg>',
+  upload:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5V4.5M8 8l4-3.5L16 8" /><path d="M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15" /></svg>',
   pencil:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.5-1L19 8.5a2.1 2.1 0 0 0-3-3L5.5 16z" /><path d="M14.5 6.5l3 3" /></svg>',
   folder:
@@ -272,6 +274,7 @@ function prettyToolName(name) {
     read: "Read",
     write: "Write",
     edit: "Edit",
+    send_file: "Send file",
     ls: "List",
     grep: "Grep",
     web_search: "Web search",
@@ -294,6 +297,7 @@ function prettyToolName(name) {
 
 function toolIcon(name) {
   if (name === "read") return ICONS.file;
+  if (name === "send_file") return ICONS.upload;
   if (name === "write" || name === "edit") return ICONS.pencil;
   if (name === "ls") return ICONS.folder;
   if (name === "grep") return ICONS.search;
@@ -311,6 +315,13 @@ function toolTitle(name, args) {
   const filePath = typeof record.path === "string" ? record.path : "";
   if (name === "read" || name === "write" || name === "edit") {
     return filePath ? `${name} ${filePath}` : name;
+  }
+  if (name === "send_file") {
+    if (!filePath) return "send file";
+    const asName = typeof record.name === "string" ? record.name.trim() : "";
+    return asName && asName !== filePath.split(/[\\/]/).pop()
+      ? `send ${filePath} as ${asName}`
+      : `send ${filePath}`;
   }
   if (name.startsWith("browser_")) {
     return browserToolTitle(name, record);
@@ -3012,6 +3023,12 @@ function toolInputText(name, args) {
     const file = typeof record.path === "string" ? record.path.trim() : "";
     return file ? `# ${file}` : "";
   }
+  if (name === "send_file") {
+    const file = typeof record.path === "string" ? record.path.trim() : "";
+    if (!file) return "";
+    const asName = typeof record.name === "string" ? record.name.trim() : "";
+    return asName ? `# send ${file} as ${asName}` : `# send ${file}`;
+  }
   if (name === "edit") {
     const file = typeof record.path === "string" ? record.path.trim() : "";
     const oldText = typeof record.oldString === "string" ? record.oldString : "";
@@ -3047,6 +3064,45 @@ function toolBodyHtml(name, args, result) {
   return toolResultHtml(result);
 }
 
+function formatFileSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return "";
+  if (value < 1024) return `${Math.round(value)} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function toolResultHasFiles(result) {
+  return Array.isArray(result?.files) && result.files.some((file) => file && typeof file.id === "string" && file.id);
+}
+
+// Files the agent sent with send_file: a download card each, served from the
+// file store. The download name comes from the `download` attribute so the
+// server can serve every file as a plain attachment.
+function toolFilesHtml(files) {
+  const list = (Array.isArray(files) ? files : []).filter(
+    (file) => file && typeof file.id === "string" && file.id,
+  );
+  if (list.length === 0) return "";
+  let html = '<div class="tool-files">';
+  for (const file of list) {
+    const name = typeof file.name === "string" && file.name ? file.name : file.id;
+    const size = formatFileSize(file.size);
+    html +=
+      `<a class="tool-file" href="/api/files/${escapeAttr(file.id)}" download="${escapeAttr(name)}" title="${escapeAttr(name)}">` +
+      `<span class="tool-file-icon">${ICONS.file}</span>` +
+      '<span class="tool-file-meta">' +
+      `<span class="tool-file-name">${escapeHtml(name)}</span>` +
+      (size ? `<span class="tool-file-size">${escapeHtml(size)}</span>` : "") +
+      "</span>" +
+      '<span class="tool-file-action">Download</span>' +
+      "</a>";
+  }
+  html += "</div>";
+  return html;
+}
+
 function toolResultHtml(result) {
   const display = typeof result.display === "string" ? result.display : "";
   const content = display || (typeof result.content === "string" ? result.content : "");
@@ -3079,6 +3135,7 @@ function toolResultHtml(result) {
     }
     html += "</div>";
   }
+  html += toolFilesHtml(result.files);
   return html;
 }
 
@@ -3110,7 +3167,11 @@ function buildToolCard(options) {
   body.innerHTML = toolBodyHtml(name, args, result);
   card.append(body);
 
-  const shouldOpen = open === true || (open !== false && result?.isError === true);
+  // A sent file is the point of the card, so it opens on its own; so does a
+  // failure, which the user needs to see.
+  const shouldOpen =
+    open === true ||
+    (open !== false && (result?.isError === true || toolResultHasFiles(result)));
   if (shouldOpen) {
     card.classList.add("open");
     body.classList.remove("hidden");
@@ -3126,7 +3187,7 @@ function updateToolCard(card, result) {
   if (summary) summary.textContent = result?.summary || (result?.isError ? "Failed" : "Done");
   const body = qs(".tool-body", card);
   if (body) body.innerHTML = toolResultHtml(result);
-  if (result?.isError) openToolCard(card);
+  if (result?.isError || toolResultHasFiles(result)) openToolCard(card);
 }
 
 function openToolCard(card) {
@@ -4090,6 +4151,7 @@ function handleToolEndEvent(data) {
     isError: data.isError === true,
     summary: data.summary,
     images: Array.isArray(data.images) ? data.images : [],
+    files: Array.isArray(data.files) ? data.files : [],
   };
   if (entry) {
     // The final card replaces the streamed body; drop any buffered output.

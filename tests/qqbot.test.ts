@@ -5,6 +5,7 @@
  * elevation registry.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -36,6 +37,7 @@ import {
   senderLabel,
   splitMarkdownReply,
   stripMention,
+  uploadQqFile,
 } from "../src/qqbot.ts";
 import { findOutsideCommandPaths } from "../src/tools.ts";
 import { normalizeAgentSettings } from "../src/storage.ts";
@@ -1718,6 +1720,366 @@ test("the <silent> key, the history limit, and the buffer flush", async () => {
     assert.doesNotMatch(lastUserText(), /<silent> alone/, "no reminder when the key is off");
     assert.equal(groupSend().length, 2, "without the key the turn still replies");
     assert.equal(sentContent(groupSend()[1]!), "(no reply)", "the tag itself never reaches QQ");
+  } finally {
+    stopAllElevations();
+    if (previousHome === undefined) delete process.env.WINDCLAW_HOME;
+    else process.env.WINDCLAW_HOME = previousHome;
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    fs.rmSync(home, { recursive: true, force: true });
+    qqServer.closeAllConnections();
+    providerServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+    await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+  }
+});
+
+test("uploadQqFile sends the file in parts and returns its file_info", async () => {
+  const calls: Array<{ url: string; auth: string; body: Record<string, unknown> }> = [];
+  const puts: Array<{ url: string; auth: string | undefined; bytes: Buffer }> = [];
+  let presign = (index: number) => `http://127.0.0.1:1/cos/part${index}`;
+  const qqServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      if (req.method === "PUT") {
+        puts.push({ url: req.url ?? "", auth: req.headers.authorization, bytes: raw });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      const body = raw.length ? (JSON.parse(raw.toString("utf8")) as Record<string, unknown>) : {};
+      calls.push({ url: `${req.method} ${req.url}`, auth: String(req.headers.authorization ?? ""), body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if ((req.url ?? "").endsWith("/upload_prepare")) {
+        res.end(
+          JSON.stringify({
+            upload_id: "up-1",
+            block_size: "6",
+            parts: [
+              { index: 0, presigned_url: presign(0), block_size: "6" },
+              { index: 1, presigned_url: presign(1), block_size: "5" },
+            ],
+          }),
+        );
+        return;
+      }
+      if ((req.url ?? "").endsWith("/files")) {
+        res.end(JSON.stringify({ file_info: "FILE-INFO-1", file_uuid: "uuid-1", ttl: 300 }));
+        return;
+      }
+      res.end("{}");
+    });
+  });
+  const qqPort = await listen(qqServer);
+  presign = (index: number) => `http://127.0.0.1:${qqPort}/cos/part${index}`;
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+  try {
+    const tokenManager = new QqTokenManager("app-1", "sec");
+    const bytes = Buffer.from("hello world");
+    const fileInfo = await uploadQqFile(tokenManager, { kind: "group", id: "g1" }, "notes.txt", bytes);
+    assert.equal(fileInfo, "FILE-INFO-1");
+
+    const prepare = calls.find((call) => call.url === "POST /v2/groups/g1/upload_prepare");
+    assert.ok(prepare, "the chunked upload starts with upload_prepare");
+    assert.equal(prepare.auth, "QQBot tok");
+    assert.equal(prepare.body.file_type, 4);
+    assert.equal(prepare.body.file_name, "notes.txt");
+    assert.equal(prepare.body.file_size, "11");
+    assert.equal(prepare.body.md5, createHash("md5").update(bytes).digest("hex"));
+    assert.equal(prepare.body.sha1, createHash("sha1").update(bytes).digest("hex"));
+    assert.equal(prepare.body.md5_10m, createHash("md5").update(bytes).digest("hex"));
+
+    // Each part is PUT to its pre-signed object-storage URL, bytes only.
+    assert.deepEqual(
+      puts.map((put) => put.bytes.toString("utf8")),
+      ["hello ", "world"],
+    );
+    assert.deepEqual(
+      puts.map((put) => put.url),
+      ["/cos/part0", "/cos/part1"],
+    );
+    assert.ok(puts.every((put) => put.auth === undefined), "no bot token on the pre-signed PUT");
+
+    const finishes = calls.filter((call) => call.url === "POST /v2/groups/g1/upload_part_finish");
+    assert.equal(finishes.length, 2);
+    assert.deepEqual(
+      finishes.map((call) => call.body.part_index),
+      [0, 1],
+    );
+    assert.deepEqual(
+      finishes.map((call) => call.body.block_size),
+      ["6", "5"],
+    );
+    assert.deepEqual(
+      finishes.map((call) => call.body.md5),
+      [
+        createHash("md5").update("hello ").digest("hex"),
+        createHash("md5").update("world").digest("hex"),
+      ],
+    );
+    assert.ok(finishes.every((call) => call.body.upload_id === "up-1"));
+
+    const merge = calls.find((call) => call.url === "POST /v2/groups/g1/files");
+    assert.ok(merge, "the parts are merged under the file's own name");
+    assert.equal(merge.body.file_type, 4);
+    assert.equal(merge.body.file_name, "notes.txt");
+    assert.equal(merge.body.upload_id, "up-1");
+    assert.equal(merge.body.srv_send_msg, false);
+  } finally {
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    qqServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+  }
+});
+
+test("uploadQqFile uses the C2C path, skips parts when QQ has the bytes, and reports errors", async () => {
+  const calls: string[] = [];
+  let failMerge = true;
+  const qqServer = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      calls.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if ((req.url ?? "").endsWith("/upload_prepare")) {
+        // QQ already holds these bytes: the instant-upload answer has no parts.
+        res.end(JSON.stringify({ upload_id: "up-2", block_size: "5", parts: [] }));
+        return;
+      }
+      if ((req.url ?? "").endsWith("/files")) {
+        res.end(
+          JSON.stringify(
+            failMerge
+              ? { code: 40093002, message: "超过今天发送文件容量上限" }
+              : { file_info: "FILE-INFO-2" },
+          ),
+        );
+        return;
+      }
+      res.end("{}");
+    });
+  });
+  const qqPort = await listen(qqServer);
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+  try {
+    const tokenManager = new QqTokenManager("app-1", "sec");
+    await assert.rejects(
+      uploadQqFile(tokenManager, { kind: "c2c", id: "u1" }, "big.zip", Buffer.from("12345")),
+      /40093002/,
+    );
+    assert.deepEqual(calls, ["POST /v2/users/u1/upload_prepare", "POST /v2/users/u1/files"]);
+
+    failMerge = false;
+    const fileInfo = await uploadQqFile(
+      tokenManager,
+      { kind: "c2c", id: "u1" },
+      "big.zip",
+      Buffer.from("12345"),
+    );
+    assert.equal(fileInfo, "FILE-INFO-2");
+
+    // An empty file never reaches the network.
+    calls.length = 0;
+    await assert.rejects(
+      uploadQqFile(tokenManager, { kind: "c2c", id: "u1" }, "empty.txt", Buffer.alloc(0)),
+      /empty/,
+    );
+    assert.deepEqual(calls, []);
+  } finally {
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    qqServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+  }
+});
+
+test("send_file in a QQ turn uploads the file and sends it to the chat", async () => {
+  const report = "quarter four numbers\n";
+  const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const partBytes: Buffer[] = [];
+  let qqPort = 0;
+  const qqServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      if (req.method === "PUT") {
+        partBytes.push(raw);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      const url = req.url ?? "";
+      const body = raw.length ? (JSON.parse(raw.toString("utf8")) as Record<string, unknown>) : {};
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (url.endsWith("/upload_prepare")) {
+        res.end(
+          JSON.stringify({
+            upload_id: "up-7",
+            block_size: String(Buffer.byteLength(report)),
+            parts: [
+              {
+                index: 0,
+                presigned_url: `http://127.0.0.1:${qqPort}/cos/part0`,
+                block_size: String(Buffer.byteLength(report)),
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url.endsWith("/files")) {
+        res.end(JSON.stringify({ file_info: "FILE-INFO-7" }));
+        return;
+      }
+      sent.push({ url, body });
+      res.end("{}");
+    });
+  });
+  qqPort = await listen(qqServer);
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+
+  // The model asks for send_file on the first step, then answers in words.
+  const providerRequests: Array<Record<string, unknown>> = [];
+  const providerServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages?: Array<{ role?: string }>;
+      };
+      providerRequests.push(body);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const answered = (body.messages ?? []).some((message) => message.role === "tool");
+      if (!answered) {
+        res.write(
+          `data: ${JSON.stringify({
+            id: "m",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_send_1",
+                      type: "function",
+                      function: { name: "send_file", arguments: JSON.stringify({ path: "report.txt" }) },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.write(
+        `data: ${JSON.stringify({ id: "m", choices: [{ index: 0, delta: { content: "Here is the report." } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  const providerPort = await listen(providerServer);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "windclaw-qq-files-"));
+  const previousHome = process.env.WINDCLAW_HOME;
+  process.env.WINDCLAW_HOME = home;
+  try {
+    fs.writeFileSync(path.join(home, "report.txt"), report);
+    const config = normalizeConfig({
+      providers: [
+        {
+          id: "mock",
+          name: "Mock",
+          kind: "openai",
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "k",
+          models: ["mock-chat"],
+        },
+      ],
+      defaultProvider: "mock",
+      defaultModel: "mock-chat",
+      workspace: home,
+      qqbot: { appId: "app-1", appSecret: "sec", owner: "owner-openid", enabled: true },
+    });
+    const logs: string[] = [];
+    const current = createQqBotState(config, (message) => logs.push(message));
+    assert.ok(current);
+    const chatSend = () => sent.filter((m) => m.url.includes("/v2/groups/chat1/messages"));
+
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-file",
+      group_openid: "chat1",
+      content: "@Windclaw send me the report",
+      author: { member_openid: "someone" },
+    });
+
+    // The tool uploaded the file's bytes and posted it as a QQ file message.
+    assert.deepEqual(
+      partBytes.map((bytes) => bytes.toString("utf8")),
+      [report],
+    );
+    const media = chatSend().filter((m) => m.body.msg_type === 7);
+    assert.equal(media.length, 1, `expected one file message, got ${media.length}`);
+    assert.deepEqual(media[0]!.body.media, { file_info: "FILE-INFO-7" });
+    assert.equal(media[0]!.body.msg_id, "m-file");
+    assert.equal(media[0]!.body.msg_seq, 1, "the file message is the first reply");
+
+    // The agent's words follow as the next message.
+    const texts = chatSend().filter((m) => m.body.msg_type === 2);
+    assert.equal(texts.length, 1);
+    const markdown = texts[0]!.body.markdown as { content?: string };
+    assert.equal(markdown.content, "Here is the report.");
+    assert.equal(texts[0]!.body.msg_seq, 2, "the text reply takes the next msg_seq");
+
+    // The session keeps the tool result with its file card, and the stored
+    // copy is what the web sidebar shows for this QQ conversation.
+    const sessionId = current.mapping.get("g:chat1")!;
+    const session = current.sessions.get(sessionId)!;
+    const toolMessage = session.messages.find((message) => message.role === "tool");
+    const part = toolMessage?.parts.find((item) => item.type === "tool_result") as
+      | { content: string; files?: Array<{ id: string; name: string }> }
+      | undefined;
+    assert.ok(part, "the turn recorded the tool result");
+    assert.match(part.content, /uploaded and sent to the chat/);
+    assert.equal(part.files?.length, 1);
+    assert.equal(part.files![0]!.name, "report.txt");
+    assert.equal(fs.readFileSync(path.join(home, "files", part.files![0]!.id), "utf8"), report);
+
+    // The agent was told the upload worked before it wrote its reply.
+    const followUp = JSON.stringify(providerRequests.at(-1));
+    assert.match(followUp, /uploaded and sent to the chat/);
   } finally {
     stopAllElevations();
     if (previousHome === undefined) delete process.env.WINDCLAW_HOME;

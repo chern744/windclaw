@@ -85,6 +85,34 @@ export interface ImageRef {
   mime: string;
 }
 
+/**
+ * A workspace file the agent sent for display (`send_file`). Bytes live in the
+ * file store under `id`; the name and size are what the response shows.
+ */
+export interface FileRef {
+  /** Blob id in the file store: 32 hex characters plus the file extension. */
+  id: string;
+  /** File name shown to the user and used for the download. */
+  name: string;
+  /** Size in bytes. */
+  size: number;
+  /** MIME type derived from the file name. */
+  mime: string;
+}
+
+/** Outcome of handing a sent file to the chat surface (QQ uploads it). */
+export interface FileDeliveryResult {
+  ok: boolean;
+  /** Why the delivery failed; shown to the agent instead of the success note. */
+  detail?: string;
+}
+
+/**
+ * Deliver a sent file to the chat the turn belongs to. The web UI reads the
+ * stored copy itself, so only QQ passes one (to upload and send the file).
+ */
+export type FileDelivery = (file: FileRef, buffer: Buffer) => Promise<FileDeliveryResult>;
+
 export interface TextPart {
   type: "text";
   text: string;
@@ -123,6 +151,8 @@ export interface ToolResultPart {
   isError?: boolean;
   summary?: string;
   images?: ImageRef[];
+  /** Files the agent sent with `send_file`, shown as download cards. */
+  files?: FileRef[];
 }
 
 export interface SearchResult {

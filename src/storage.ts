@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { normalizePermissionMode } from "./config.ts";
 import { randomId } from "./util.ts";
 import type {
   ChatMessage,
+  FileRef,
   ImageRef,
   SessionAgentSettings,
   SessionMeta,
@@ -84,6 +86,129 @@ export class MediaStore {
   pathFor(mediaId: string): string {
     if (!MEDIA_ID_PATTERN.test(mediaId)) throw new Error("Invalid media id.");
     return path.join(this.dir, mediaId);
+  }
+}
+
+const FILE_ID_PATTERN = /^[a-f0-9]{32}(?:\.[a-z0-9]{1,12})?$/;
+
+const FILE_MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  txt: "text/plain",
+  log: "text/plain",
+  md: "text/markdown",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  json: "application/json",
+  xml: "application/xml",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  js: "text/javascript",
+  zip: "application/zip",
+  gz: "application/gzip",
+  tar: "application/x-tar",
+  "7z": "application/x-7z-compressed",
+  rar: "application/vnd.rar",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  svg: "image/svg+xml",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+/** MIME type for a file name; unknown extensions download as plain bytes. */
+export function fileMimeFor(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return "application/octet-stream";
+  const ext = name.slice(dot + 1).toLowerCase();
+  return FILE_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/**
+ * The name a sent file is shown and downloaded under: path parts, control
+ * characters and the characters Windows rejects are dropped, and an over-long
+ * name is shortened while keeping its extension.
+ */
+export function cleanFileName(name: string, fallback = "file"): string {
+  const base = String(name ?? "").split(/[\\/]/).pop() ?? "";
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  if (!cleaned) return fallback;
+  if (cleaned.length <= 120) return cleaned;
+  const dot = cleaned.lastIndexOf(".");
+  const ext = dot > 0 && cleaned.length - dot <= 16 ? cleaned.slice(dot) : "";
+  return `${cleaned.slice(0, 120 - ext.length).trim()}${ext}`;
+}
+
+/**
+ * Files the agent sent with `send_file`. Blobs are content-addressed (the id
+ * starts with a hash of the bytes), so sending the same file again reuses the
+ * stored copy, and a session's tool card keeps working after the workspace
+ * file is moved or deleted.
+ */
+export class FileStore {
+  readonly dir: string;
+
+  constructor(dir: string) {
+    this.dir = dir;
+  }
+
+  ensure(): void {
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  save(buffer: Buffer, name: string): FileRef {
+    if (buffer.length === 0) throw new Error("The file is empty.");
+    const clean = cleanFileName(name);
+    const dot = clean.lastIndexOf(".");
+    const ext = dot > 0 ? clean.slice(dot + 1).toLowerCase() : "";
+    const hash = createHash("sha256").update(buffer).digest("hex").slice(0, 32);
+    const id = /^[a-z0-9]{1,12}$/.test(ext) ? `${hash}.${ext}` : hash;
+    const target = this.pathFor(id);
+    if (!fs.existsSync(target)) {
+      this.ensure();
+      fs.writeFileSync(target, buffer);
+    }
+    return { id, name: clean, size: buffer.length, mime: fileMimeFor(clean) };
+  }
+
+  exists(id: string): boolean {
+    if (!FILE_ID_PATTERN.test(id)) return false;
+    return fs.existsSync(this.pathFor(id));
+  }
+
+  read(id: string): { buffer: Buffer; mime: string } {
+    if (!FILE_ID_PATTERN.test(id)) throw new Error("Invalid file id.");
+    return { buffer: fs.readFileSync(this.pathFor(id)), mime: fileMimeFor(id) };
+  }
+
+  mimeFor(id: string): string {
+    return fileMimeFor(id);
+  }
+
+  pathFor(id: string): string {
+    if (!FILE_ID_PATTERN.test(id)) throw new Error("Invalid file id.");
+    return path.join(this.dir, id);
   }
 }
 

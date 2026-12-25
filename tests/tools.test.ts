@@ -6,7 +6,13 @@ import test from "node:test";
 import { MediaStore } from "../src/storage.ts";
 import { answerAsk } from "../src/asks.ts";
 import { stopAllBackgroundJobs } from "../src/background.ts";
-import { createTools, findTool, summarizeToolInput, type ToolDef } from "../src/tools.ts";
+import {
+  createTools,
+  findTool,
+  MAX_SEND_FILE_BYTES,
+  summarizeToolInput,
+  type ToolDef,
+} from "../src/tools.ts";
 
 interface Fixture {
   root: string;
@@ -106,11 +112,11 @@ test("read rejects paths outside the workspace", async () => {
   }
 });
 
-test("read-only mode omits write and edit but can still ask", () => {
+test("read-only mode omits write and edit but can still send files and ask", () => {
   const fix = fixture();
   try {
     const names = toolsFor(fix, { allowWrite: false, allowShell: false }).map((item) => item.name);
-    assert.deepEqual(names, ["read", "ls", "grep", "ask_user"]);
+    assert.deepEqual(names, ["read", "ls", "grep", "send_file", "ask_user"]);
   } finally {
     fix.cleanup();
   }
@@ -533,6 +539,12 @@ test("summarizeToolInput formats common tool calls", () => {
   assert.equal(summarizeToolInput("shell_stop", { id: "abc123" }), "stop shell abc123");
   assert.equal(summarizeToolInput("ask_user", { question: "Which one?" }), "ask Which one?");
   assert.equal(summarizeToolInput("ask_user", {}), "ask user");
+  assert.equal(summarizeToolInput("send_file", { path: "out/report.pdf" }), "send out/report.pdf");
+  assert.equal(
+    summarizeToolInput("send_file", { path: "notes.txt", name: "Q4 notes.txt" }),
+    "send notes.txt as Q4 notes.txt",
+  );
+  assert.equal(summarizeToolInput("send_file", {}), "send file");
   assert.equal(summarizeToolInput("rename_session", { title: "Fix login" }), "rename “Fix login”");
   assert.equal(summarizeToolInput("rename_session", {}), "rename chat");
   assert.equal(summarizeToolInput("mystery", null), "mystery");
@@ -651,6 +663,126 @@ test("ask_user rejects an empty question", async () => {
       tool(toolsFor(fix), "ask_user").run({ question: "   " }, signal()),
       /must not be empty/,
     );
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("send_file keeps a copy and reports it for display, with or without a chat", async () => {
+  const fix = fixture();
+  try {
+    fs.writeFileSync(path.join(fix.workspace, "report.md"), "# Q4\nrevenue up\n");
+    const outcome = await tool(toolsFor(fix), "send_file").run({ path: "report.md" }, signal());
+    assert.equal(outcome.isError, undefined);
+    assert.match(outcome.content, /Sent report\.md \(16 B\) from report\.md/);
+    assert.equal(outcome.summary, "report.md · 16 B");
+    assert.equal(outcome.files?.length, 1);
+    const file = outcome.files![0]!;
+    assert.match(file.id, /^[a-f0-9]{32}\.md$/);
+    assert.equal(file.name, "report.md");
+    assert.equal(file.size, 16);
+    assert.equal(file.mime, "text/markdown");
+    // The web turn has no chat to upload to, so nothing claims it was sent.
+    assert.doesNotMatch(outcome.content, /uploaded/);
+    // The copy lives beside the media store and outlives the workspace file.
+    const stored = path.join(fix.root, "files", file.id);
+    assert.equal(fs.readFileSync(stored, "utf8"), "# Q4\nrevenue up\n");
+    fs.rmSync(path.join(fix.workspace, "report.md"));
+    assert.equal(fs.readFileSync(stored, "utf8"), "# Q4\nrevenue up\n");
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("send_file takes a display name and hands the bytes to the chat", async () => {
+  const fix = fixture();
+  try {
+    fs.writeFileSync(path.join(fix.workspace, "notes.txt"), "seven\n");
+    const delivered: Array<{ name: string; text: string }> = [];
+    const tools = toolsFor(fix, {
+      deliverFile: async (file, buffer) => {
+        delivered.push({ name: file.name, text: buffer.toString("utf8") });
+        return { ok: true };
+      },
+    });
+    const outcome = await tool(tools, "send_file").run(
+      { path: "notes.txt", name: "Q4 notes.txt" },
+      signal(),
+    );
+    assert.equal(outcome.isError, undefined);
+    const file = outcome.files![0]!;
+    assert.equal(file.name, "Q4 notes.txt");
+    assert.equal(file.mime, "text/plain");
+    assert.match(file.id, /\.txt$/);
+    assert.match(outcome.content, /Sent Q4 notes\.txt \(6 B\)/);
+    assert.match(outcome.content, /uploaded and sent to the chat/);
+    assert.deepEqual(delivered, [{ name: "Q4 notes.txt", text: "seven\n" }]);
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("send_file reports a chat upload failure to the agent", async () => {
+  const fix = fixture();
+  try {
+    fs.writeFileSync(path.join(fix.workspace, "big.bin"), "data");
+    for (const deliverFile of [
+      async () => ({ ok: false, detail: "the daily upload quota is used up" }),
+      async () => {
+        throw new Error("network down");
+      },
+    ]) {
+      const outcome = await tool(toolsFor(fix, { deliverFile }), "send_file").run(
+        { path: "big.bin" },
+        signal(),
+      );
+      assert.equal(outcome.isError, true);
+      assert.match(outcome.content, /could not take the file/);
+      assert.match(outcome.content, /daily upload quota|network down/);
+      // The card is still shown, so the file reaches the user another way.
+      assert.equal(outcome.files?.length, 1);
+    }
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("send_file rejects folders, empty files, oversized files, and outside paths", async () => {
+  const fix = fixture();
+  try {
+    const send = tool(toolsFor(fix), "send_file");
+    await assert.rejects(send.run({ path: "missing.txt" }, signal()), /ENOENT|no such file/i);
+    fs.mkdirSync(path.join(fix.workspace, "folder"));
+    await assert.rejects(send.run({ path: "folder" }, signal()), /is not a file/);
+    fs.writeFileSync(path.join(fix.workspace, "empty.txt"), "");
+    await assert.rejects(send.run({ path: "empty.txt" }, signal()), /is empty/);
+    fs.writeFileSync(path.join(fix.workspace, "huge.bin"), "");
+    fs.truncateSync(path.join(fix.workspace, "huge.bin"), MAX_SEND_FILE_BYTES + 1);
+    await assert.rejects(send.run({ path: "huge.bin" }, signal()), /send limit is 50\.0 MB/);
+    await assert.rejects(send.run({ path: "../outside/secret.txt" }, signal()), /outside the workspace/);
+  } finally {
+    fix.cleanup();
+  }
+});
+
+test("send_file asks before sending a file outside the workspace", async () => {
+  const fix = fixture();
+  try {
+    const requests: string[] = [];
+    const tools = toolsFor(fix);
+    const outcome = await tool(tools, "send_file").run(
+      { path: path.join(fix.outside, "secret.txt") },
+      {
+        signal: new AbortController().signal,
+        onElevation: async (request) => {
+          requests.push(request.action);
+          return true;
+        },
+      },
+    );
+    assert.equal(outcome.files?.length, 1);
+    assert.equal(outcome.files![0]!.name, "secret.txt");
+    assert.match(requests[0] ?? "", /send a file outside the workspace/);
   } finally {
     fix.cleanup();
   }

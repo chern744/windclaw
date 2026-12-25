@@ -183,6 +183,7 @@ async function startMockProvider(): Promise<MockProvider> {
           const wantsAsk = /\bask\b/i.test(lastUserText);
           const wantsOutside = /\boutside\b/i.test(lastUserText);
           const wantsRename = /\brename\b/i.test(lastUserText);
+          const wantsDeliver = /\bdeliver\b/i.test(lastUserText);
           const args = wantsAsk
             ? JSON.stringify({
                 question: "Which flavor should the demo use?",
@@ -190,15 +191,25 @@ async function startMockProvider(): Promise<MockProvider> {
               })
             : wantsRename
               ? JSON.stringify({ title: "Renamed by mock" })
-              : wantsOutside
-                ? JSON.stringify({ path: "../outside-elev/x.txt", content: "granted write\n" })
-                : JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
-          const toolName = wantsAsk ? "ask_user" : wantsRename ? "rename_session" : "write";
+              : wantsDeliver
+                ? JSON.stringify({ path: "report.txt", name: "Q4 report.txt" })
+                : wantsOutside
+                  ? JSON.stringify({ path: "../outside-elev/x.txt", content: "granted write\n" })
+                  : JSON.stringify({ path: "hello.txt", content: "hello from mock\n" });
+          const toolName = wantsAsk
+            ? "ask_user"
+            : wantsRename
+              ? "rename_session"
+              : wantsDeliver
+                ? "send_file"
+                : "write";
           const callId = wantsAsk
             ? "call_mock_ask"
             : wantsRename
               ? "call_mock_rename"
-              : "call_mock_1";
+              : wantsDeliver
+                ? "call_mock_send"
+                : "call_mock_1";
           const fragments = args.match(/[\s\S]{1,8}/g) ?? [args];
           for (let index = 0; index < fragments.length; index += 1) {
             res.write(
@@ -2053,6 +2064,72 @@ test("server integration", async (t) => {
         body: "{}",
       });
       assert.equal(wrongType.status, 415);
+    });
+
+    await t.test("send_file shows a download card and serves the stored copy", async () => {
+      const reportPath = path.join(workspace, "report.txt");
+      fs.writeFileSync(reportPath, "quarter four numbers\n");
+      try {
+        const result = await chat(base, {
+          text: "Please deliver the report",
+          providerId: "mock",
+          model: "mock-chat",
+        });
+        assert.equal(result.status, 200);
+        const ends = eventsOf(result.events, "tool_end");
+        assert.equal(ends.length, 1);
+        assert.equal(ends[0]?.isError, false);
+        assert.equal(ends[0]?.name, "send_file");
+        const files = ends[0]?.files as Array<{
+          id: string;
+          name: string;
+          size: number;
+          mime: string;
+        }>;
+        assert.ok(Array.isArray(files) && files.length === 1, "the event carries the sent file");
+        assert.match(files[0]!.id, /^[a-f0-9]{32}\.txt$/);
+        assert.equal(files[0]!.name, "Q4 report.txt");
+        assert.equal(files[0]!.size, Buffer.byteLength("quarter four numbers\n"));
+        assert.equal(files[0]!.mime, "text/plain");
+        assert.match(String(ends[0]?.content), /Sent Q4 report\.txt/);
+        assert.match(String(ends[0]?.summary), /Q4 report\.txt/);
+
+        const download = await fetch(`${base}/api/files/${files[0]!.id}`);
+        assert.equal(download.status, 200);
+        // Served as a plain attachment so an HTML or SVG artifact cannot run
+        // script on the app's origin.
+        assert.equal(download.headers.get("content-type"), "application/octet-stream");
+        assert.match(String(download.headers.get("content-disposition")), /^attachment/);
+        assert.equal(download.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(await download.text(), "quarter four numbers\n");
+
+        // The card keeps working after the workspace file is gone, and the
+        // stored copy is what the session replay renders from.
+        fs.rmSync(reportPath);
+        const again = await fetch(`${base}/api/files/${files[0]!.id}`);
+        assert.equal(again.status, 200);
+        assert.equal(await again.text(), "quarter four numbers\n");
+        assert.equal(
+          (await fetch(`${base}/api/files/00000000000000000000000000000000.txt`)).status,
+          404,
+        );
+        assert.equal((await fetch(`${base}/api/files/not-a-file`)).status, 404);
+
+        const sessionId = String(eventsOf(result.events, "session")[0]?.id ?? "");
+        const stored = await api<{
+          session: {
+            messages: Array<{ role: string; parts: Array<{ type: string; files?: unknown[] }> }>;
+          };
+        }>(base, `/api/sessions/${sessionId}`);
+        assert.equal(stored.status, 200);
+        const toolPart = stored.body.session.messages
+          .filter((message) => message.role === "tool")
+          .flatMap((message) => message.parts)
+          .find((part) => part.type === "tool_result");
+        assert.equal(toolPart?.files?.length, 1, "the tool result keeps the file for replays");
+      } finally {
+        fs.rmSync(reportPath, { force: true });
+      }
     });
 
     await t.test("the UI files are served with security headers", async () => {
