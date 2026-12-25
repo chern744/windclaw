@@ -27,6 +27,12 @@ interface OpenAiImagePart {
   image_url: { url: string };
 }
 
+/** A provider-side file reference (DeepSeek Files API) instead of inline base64. */
+interface OpenAiFilePart {
+  type: "file";
+  file_id: string;
+}
+
 interface OpenAiToolCall {
   id: string;
   type: "function";
@@ -35,7 +41,7 @@ interface OpenAiToolCall {
 
 interface OpenAiMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string | null | Array<OpenAiTextPart | OpenAiImagePart>;
+  content: string | null | Array<OpenAiTextPart | OpenAiImagePart | OpenAiFilePart>;
   tool_calls?: OpenAiToolCall[];
   tool_call_id?: string;
   reasoning_content?: string;
@@ -61,8 +67,20 @@ async function toOpenAiMessages(
   messages: ChatMessage[],
   loadImage: (mediaId: string) => Promise<{ data: string; mime: string }>,
   includeReasoning: boolean,
+  loadFileRef?: (mediaId: string) => Promise<string | null>,
 ): Promise<OpenAiMessage[]> {
   const output: OpenAiMessage[] = [{ role: "system", content: system }];
+  // A `file_id` reference (DeepSeek Files API) keeps the image out of the
+  // body; inline base64 is the fallback.
+  const imagePart = async (mediaId: string): Promise<OpenAiImagePart | OpenAiFilePart> => {
+    const fileId = loadFileRef ? await loadFileRef(mediaId) : null;
+    if (fileId) return { type: "file", file_id: fileId };
+    const image = await loadImage(mediaId);
+    return {
+      type: "image_url",
+      image_url: { url: `data:${image.mime};base64,${image.data}` },
+    };
+  };
   // Images returned by tools ride in a synthetic user message, but they must
   // not split the run of `tool` replies that has to directly follow the
   // assistant `tool_calls` message. Hold them until that run ends.
@@ -74,21 +92,17 @@ async function toOpenAiMessages(
     }
     if (message.role === "user") {
       const texts: string[] = [];
-      const images: OpenAiImagePart[] = [];
+      const images: Array<OpenAiImagePart | OpenAiFilePart> = [];
       for (const part of message.parts) {
         if (part.type === "text") {
           texts.push(part.text);
         } else if (part.type === "image") {
-          const image = await loadImage(part.mediaId);
-          images.push({
-            type: "image_url",
-            image_url: { url: `data:${image.mime};base64,${image.data}` },
-          });
+          images.push(await imagePart(part.mediaId));
         }
       }
       const text = texts.join("\n\n").trim();
       if (images.length > 0) {
-        const content: Array<OpenAiTextPart | OpenAiImagePart> = [];
+        const content: Array<OpenAiTextPart | OpenAiImagePart | OpenAiFilePart> = [];
         if (text) content.push({ type: "text", text });
         content.push(...images);
         output.push({ role: "user", content });
@@ -128,7 +142,7 @@ async function toOpenAiMessages(
       continue;
     }
     if (message.role === "tool") {
-      const imageParts: OpenAiImagePart[] = [];
+      const imageParts: Array<OpenAiImagePart | OpenAiFilePart> = [];
       const imageLabels: string[] = [];
       for (const part of message.parts) {
         if (part.type !== "tool_result") continue;
@@ -139,11 +153,7 @@ async function toOpenAiMessages(
         });
         if (part.images) {
           for (const image of part.images) {
-            const loaded = await loadImage(image.mediaId);
-            imageParts.push({
-              type: "image_url",
-              image_url: { url: `data:${loaded.mime};base64,${loaded.data}` },
-            });
+            imageParts.push(await imagePart(image.mediaId));
             imageLabels.push(`${part.name} (${part.summary ?? "image"})`);
           }
         }
@@ -170,6 +180,7 @@ async function buildBody(
   request: Parameters<ProviderAdapter>[0],
   includeUsage: boolean,
   includeReasoning: boolean,
+  files: boolean,
 ): Promise<Record<string, unknown>> {
   const body: Record<string, unknown> = {
     model: request.model,
@@ -178,6 +189,7 @@ async function buildBody(
       request.messages,
       request.loadImage,
       includeReasoning,
+      files ? request.loadFileRef : undefined,
     ),
     stream: true,
   };
@@ -209,12 +221,12 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
   const endpoint = joinUrl(request.provider.baseUrl, "chat/completions");
   const includeReasoning = replaysReasoning(request.provider, request.model);
   const signal = request.signal;
-  const send = async (includeUsage: boolean): Promise<Response> => {
+  const send = async (includeUsage: boolean, files: boolean): Promise<Response> => {
     try {
       return await fetch(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify(await buildBody(request, includeUsage, includeReasoning)),
+        body: JSON.stringify(await buildBody(request, includeUsage, includeReasoning, files)),
         signal,
       });
     } catch (error) {
@@ -223,11 +235,14 @@ export const openAiAdapter: ProviderAdapter = async function* openAiAdapter(requ
     }
   };
 
-  let response = await send(true);
+  let response = await send(true, true);
   if (response.status === 400) {
     const bodyText = await response.clone().text().catch(() => "");
     if (/stream_options|include_usage|unknown (field|parameter)/i.test(bodyText)) {
-      response = await send(false);
+      response = await send(false, true);
+    } else if (/\bfile(_id)?\b|unknown variant/i.test(bodyText)) {
+      // This endpoint does not take `file_id` image parts; inline the images.
+      response = await send(true, false);
     }
   }
   if (!response.ok) throw await responseError(response, request.provider.name);

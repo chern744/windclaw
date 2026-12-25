@@ -10,6 +10,7 @@ import {
   type CompactionStreamEvent,
 } from "./compact.ts";
 import { adapterFor, nativeSearchEnabled, visionEnabled } from "./providers/index.ts";
+import { ensureFileId, filesApiStyle } from "./files.ts";
 import {
   errorMessage,
   isAbortError,
@@ -280,6 +281,17 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     const { buffer, mime } = options.media.read(mediaId);
     return { data: buffer.toString("base64"), mime };
   };
+  // With a Files API (DeepSeek) an image is uploaded once and referenced by
+  // `file_id` from then on, so later requests carry kilobytes instead of
+  // megabytes of base64. A failed upload just means inline base64 as before.
+  const loadFileRef = async (mediaId: string): Promise<string | null> => {
+    if (!filesApiStyle(provider)) return null;
+    try {
+      return await ensureFileId(provider, mediaId, options.media);
+    } catch {
+      return null;
+    }
+  };
 
   const emitError = (message: string): void => {
     emit({ type: "error", message });
@@ -433,6 +445,7 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
           ? { budgetTokens: provider.thinkingBudgetTokens }
           : undefined,
         loadImage,
+        loadFileRef,
         signal,
       }) as AsyncGenerator<unknown, ProviderResult, void>;
     } catch (error) {

@@ -29,6 +29,7 @@ import {
   isVoiceAttachment,
   readMentions,
   renderFaces,
+  renderReplyMentions,
   renderMentions,
   safeFileName,
   saveWorkspaceFile,
@@ -299,6 +300,26 @@ test("QQ face markup decodes to its [description] form", () => {
   assert.deepEqual(faceMarkupInfo(`${face("[诶嘿]")}${face("[笑]")}`), { faces: 2, other: false });
   assert.deepEqual(faceMarkupInfo(`${face("[诶嘿]")} hi`), { faces: 1, other: true });
   assert.deepEqual(faceMarkupInfo("[图片]"), { faces: 0, other: true });
+});
+
+test("the agent's @userN becomes a QQ mention", () => {
+  const users = ["openid-a", "openid-b"];
+  const names: Record<string, string> = { "openid-a": "Alice", "openid-b": "Bob" };
+  const rendered = renderReplyMentions("@user1 hi @user 2 and @user9", users, (id) => names[id] ?? "");
+  assert.equal(
+    rendered.markdown,
+    '<qqbot-at-user id="openid-a" /> hi <qqbot-at-user id="openid-b" /> and @user9',
+    "known members become <qqbot-at-user> tags; an unknown number stays as typed",
+  );
+  assert.equal(rendered.plain, "@Alice hi @Bob and @user9", "plain text names the member");
+  assert.deepEqual(renderReplyMentions("no mentions", users, () => "X"), {
+    markdown: "no mentions",
+    plain: "no mentions",
+  });
+  // Case-insensitive, and a member with no known name falls back to @userN.
+  const nameless = renderReplyMentions("@USER1 there", users);
+  assert.equal(nameless.markdown, '<qqbot-at-user id="openid-a" /> there');
+  assert.equal(nameless.plain, "@user1 there");
 });
 
 test("mentions render as readable labels; only the bot's leading mention is stripped", () => {
@@ -1441,6 +1462,124 @@ test("a QQ reply goes out as markdown messages, with a plain text fallback", asy
   }
 });
 
+test("a group reply @userN becomes a real QQ mention", async () => {
+  const sentMessages: Array<{
+    url: string;
+    body: { content?: string; markdown?: { content?: string }; msg_type?: number };
+  }> = [];
+  let nextReply = "ok";
+  let rejectMarkdown = false;
+  const qqServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      if (req.url === "/token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "tok", expires_in: 7200 }));
+        return;
+      }
+      const body = text ? (JSON.parse(text) as { msg_type?: number }) : {};
+      if (rejectMarkdown && body.msg_type === 2) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: 304036, message: "markdown is not allowed" }));
+        return;
+      }
+      sentMessages.push({ url: req.url ?? "", body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  const qqPort = await listen(qqServer);
+  process.env.QQ_TOKEN_URL = `http://127.0.0.1:${qqPort}/token`;
+  process.env.QQ_API_BASE = `http://127.0.0.1:${qqPort}`;
+
+  const providerServer = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ id: "m", choices: [{ index: 0, delta: { content: nextReply } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  const providerPort = await listen(providerServer);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "windclaw-qq-mention-"));
+  const previousHome = process.env.WINDCLAW_HOME;
+  process.env.WINDCLAW_HOME = home;
+  try {
+    const config = normalizeConfig({
+      providers: [
+        {
+          id: "mock",
+          name: "Mock",
+          kind: "openai",
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "k",
+          models: ["mock-chat"],
+        },
+      ],
+      defaultProvider: "mock",
+      defaultModel: "mock-chat",
+      workspace: home,
+      qqbot: { appId: "app-1", appSecret: "sec", owner: "owner-openid", enabled: true },
+    });
+    const current = createQqBotState(config, () => {});
+    assert.ok(current);
+    const groupSend = () => sentMessages.filter((m) => m.url.includes("/v2/groups/chat1/messages"));
+
+    // user 1 is Alice, user 2 is Bob: @user1 / @user 2 reach them by openid.
+    nextReply = "@user1 ping";
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-1",
+      group_openid: "chat1",
+      content: "@Windclaw say hi",
+      author: { member_openid: "openid-a", username: "Alice" },
+    });
+    nextReply = "@user 2 got it";
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-2",
+      group_openid: "chat1",
+      content: "@Windclaw and Bob?",
+      author: { member_openid: "openid-b", username: "Bob" },
+    });
+    const mentions = groupSend();
+    assert.equal(mentions[0]!.body.msg_type, 2);
+    assert.equal(mentions[0]!.body.markdown?.content, '<qqbot-at-user id="openid-a" /> ping');
+    assert.equal(mentions[1]!.body.markdown?.content, '<qqbot-at-user id="openid-b" /> got it');
+
+    // The plain text fallback cannot carry a mention tag: it names the member.
+    rejectMarkdown = true;
+    sentMessages.length = 0;
+    nextReply = "@user1 again";
+    await handleDispatch(current, "GROUP_AT_MESSAGE_CREATE", {
+      id: "m-3",
+      group_openid: "chat1",
+      content: "@Windclaw once more",
+      author: { member_openid: "openid-a", username: "Alice" },
+    });
+    assert.equal(groupSend()[0]!.body.msg_type, 0);
+    assert.equal(groupSend()[0]!.body.content, "@Alice again");
+  } finally {
+    stopAllElevations();
+    if (previousHome === undefined) delete process.env.WINDCLAW_HOME;
+    else process.env.WINDCLAW_HOME = previousHome;
+    delete process.env.QQ_TOKEN_URL;
+    delete process.env.QQ_API_BASE;
+    fs.rmSync(home, { recursive: true, force: true });
+    qqServer.closeAllConnections();
+    providerServer.closeAllConnections();
+    await new Promise<void>((resolve) => qqServer.close(() => resolve()));
+    await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+  }
+});
+
 test("the <silent> key, the history limit, and the buffer flush", async () => {
   const sentMessages: Array<{
     url: string;
@@ -1530,7 +1669,7 @@ test("the <silent> key, the history limit, and the buffer flush", async () => {
     });
     assert.match(
       lastUserText(),
-      /^\(Reply with <silent> alone if this message needs no answer from you\.\)\n/,
+      /^\(Reply with <silent> alone if you aren't interested in replying\.\)\n/,
       "the silent reminder opens the QQ message",
     );
     assert.equal(groupSend().length, 0, "a <silent> reply sends nothing");

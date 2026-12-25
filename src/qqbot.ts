@@ -415,7 +415,10 @@ export interface QqReplyTarget {
 
 /** One message on its way to QQ. */
 export interface OutgoingQqMessage {
+  /** Markdown body (or the plain text when `markdown` is not set). */
   content: string;
+  /** Plain-text fallback body when it differs from `content`. */
+  plain?: string;
   /** Send as a markdown message (`msg_type: 2`), falling back to plain text. */
   markdown?: boolean;
 }
@@ -453,7 +456,7 @@ async function postMessage(
       : `/v2/users/${encodeURIComponent(target.id)}/messages`;
   const plain = (id?: string): Record<string, unknown> => ({
     msg_type: 0,
-    content: message.content,
+    content: message.plain ?? message.content,
     msg_seq: msgSeq,
     ...(id ? { msg_id: id } : {}),
   });
@@ -751,7 +754,7 @@ interface HistoryEntry {
 const HISTORY_LIMIT = 40;
 const HISTORY_MAX_CHARS = 6_000;
 /** Cap on buffered history images loaded into one turn. */
-const MAX_HISTORY_IMAGES = 6;
+const MAX_HISTORY_IMAGES = 4;
 /** Folder inside the workspace that downloaded QQ files land in. */
 const QQ_FILE_DIR = "qq-files";
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -760,13 +763,45 @@ const MAX_FILES_PER_TURN = 6;
 const MAX_TRANSCRIPT_CHARS = 4_000;
 /** Told to the agent so it can choose where its QQ messages break. */
 const QQ_REPLY_GUIDANCE =
-  "This is a QQ chat: your reply is rendered as QQ Markdown (headings, **bold**, _italic_, ~~strike~~, lists, > quotes, links, images from public URLs; no tables or HTML). A blank line starts a new QQ message — use it to send several messages in a row, and keep a list, quote or code block together in one block.";
+  "This is a QQ chat: your reply is rendered as QQ Markdown (headings, **bold**, _italic_, ~~strike~~, lists, > quotes, links, images from public URLs; no tables or HTML). A blank line starts a new QQ message — use it to send several messages in a row, and keep a list, quote or code block together in one block. To @mention a member, write @user1, @user2 … using the user numbers shown in the conversation (e.g. [from QQ user 2 (小红)]); it is sent as a real QQ mention.";
 /** The `<silent>` reply key, and the per-turn reminder of it. */
 const SILENT_TAG = /<silent\s*\/?>/gi;
 const SILENT_TAG_TEST = /<silent\s*\/?>/i;
-const QQ_SILENT_HINT = "(Reply with <silent> alone if this message needs no answer from you.)";
+const QQ_SILENT_HINT = "(Reply with <silent> alone if you aren't interested in replying.)";
 /** Removes the `<silent>` reminder so quote matching sees the sender's words. */
 const SILENT_HINT_BLOCK = /^\(Reply with <silent>[^\n]*\)\s*\n/;
+/** How the agent mentions a member in its reply: `@user1`, `@user 1`. */
+const REPLY_MENTION = /@user\s*(\d{1,3})\b/gi;
+
+/**
+ * Turn the agent's `@userN` into a real QQ mention. Group markdown messages
+ * take `<qqbot-at-user id="{member_openid}" />`; plain text cannot carry a
+ * mention, so that fallback says `@name` (or `@userN` when no name is known).
+ * A number that is not in `users` is left as typed.
+ */
+export function renderReplyMentions(
+  text: string,
+  users: string[],
+  nameFor: (openid: string) => string = () => "",
+): { markdown: string; plain: string } {
+  const source = text ?? "";
+  const resolve = (digits: string): { openid: string; index: number } | null => {
+    const index = Number(digits);
+    const openid = users[index - 1];
+    return openid ? { openid, index } : null;
+  };
+  const markdown = source.replace(REPLY_MENTION, (match, digits: string) => {
+    const found = resolve(digits);
+    return found ? `<qqbot-at-user id="${found.openid}" />` : match;
+  });
+  const plain = source.replace(REPLY_MENTION, (match, digits: string) => {
+    const found = resolve(digits);
+    if (!found) return match;
+    const name = nameFor(found.openid);
+    return name ? `@${name}` : `@user${found.index}`;
+  });
+  return { markdown, plain };
+}
 /** Whisper model used when the transcription provider is OpenAI-compatible. */
 const TRANSCRIBE_DEFAULT_MODEL = "whisper-1";
 
@@ -2010,7 +2045,18 @@ async function runTurn(current: QqBotState, chat: ChatInfo, text: string): Promi
   // QQ renders markdown for group and C2C chats, so the reply goes out as
   // `msg_type: 2` markdown messages (blank line = new message), with a plain
   // text fallback inside `postMessage` if the bot or client rejects markdown.
+  // In a group, the agent's `@userN` becomes a real QQ mention; the plain
+  // fallback says the member's name instead.
   const replyText = replyBody || "(no reply)";
-  const messages = splitMarkdownReply(replyText).map((content) => ({ content, markdown: true }));
+  const names = new Map<string, string>();
+  for (const message of session.messages) {
+    if (message.qqSender && message.qqSenderName) names.set(message.qqSender, message.qqSenderName);
+  }
+  const users = session.qqUsers ?? [];
+  const messages = splitMarkdownReply(replyText).map((content) => {
+    if (chat.target.kind !== "group") return { content, markdown: true };
+    const { markdown, plain } = renderReplyMentions(content, users, (openid) => names.get(openid) ?? "");
+    return { content: markdown, plain, markdown: true };
+  });
   await sendChatReply(current, chat, replyText, messages);
 }

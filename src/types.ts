@@ -19,6 +19,12 @@ export interface ProviderConfig {
   maxTokens?: number;
   /** Extended-thinking budget in tokens; unset/0 keeps thinking off. */
   thinkingBudgetTokens?: number;
+  /**
+   * Upload images to the provider's Files API and reference them by `file_id`
+   * instead of inlining base64. Detected automatically for DeepSeek hosts;
+   * set this to force it on for a compatible proxy.
+   */
+  filesApi?: boolean;
 }
 
 export type SearchBackend = "duckduckgo" | "tavily" | "brave" | "searxng" | "none";
@@ -309,6 +315,12 @@ export interface ProviderRequest {
   /** Requested extended-thinking budget; each adapter translates it per API. */
   thinking?: { budgetTokens: number };
   loadImage: (mediaId: string) => Promise<LoadedImage>;
+  /**
+   * A provider-side `file_id` for a media image (DeepSeek Files API), when the
+   * provider supports it. Adapters reference the file instead of inlining
+   * base64; `null` means "no file, send the image inline".
+   */
+  loadFileRef?: (mediaId: string) => Promise<string | null>;
   signal: AbortSignal;
 }
 

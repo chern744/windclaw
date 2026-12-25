@@ -27,7 +27,9 @@ type AnthropicBlock = (
   | { type: "text"; text: string }
   | {
       type: "image";
-      source: { type: "base64"; media_type: string; data: string };
+      source:
+        | { type: "base64"; media_type: string; data: string }
+        | { type: "file"; file_id: string };
     }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
   | { type: "thinking"; thinking: string; signature?: string }
@@ -87,8 +89,24 @@ export function anthropicEndpoint(baseUrl: string): string {
 async function toAnthropicMessages(
   messages: ChatMessage[],
   loadImage: (mediaId: string) => Promise<{ data: string; mime: string }>,
-): Promise<AnthropicMessage[]> {
+  loadFileRef?: (mediaId: string) => Promise<string | null>,
+): Promise<{ messages: AnthropicMessage[]; usedFiles: boolean }> {
   const output: AnthropicMessage[] = [];
+  const state = { usedFiles: false };
+  // A `file_id` reference keeps the image out of the request body; inline
+  // base64 stays the default when the provider has no Files API entry.
+  const imageBlock = async (mediaId: string): Promise<AnthropicBlock> => {
+    const fileId = loadFileRef ? await loadFileRef(mediaId) : null;
+    if (fileId) {
+      state.usedFiles = true;
+      return { type: "image", source: { type: "file", file_id: fileId } };
+    }
+    const image = await loadImage(mediaId);
+    return {
+      type: "image",
+      source: { type: "base64", media_type: image.mime, data: image.data },
+    };
+  };
   const push = (role: "user" | "assistant", blocks: AnthropicBlock[]): void => {
     if (blocks.length === 0) return;
     const last = output.at(-1);
@@ -106,11 +124,7 @@ async function toAnthropicMessages(
         if (part.type === "text" && part.text.trim()) {
           blocks.push({ type: "text", text: part.text });
         } else if (part.type === "image") {
-          const image = await loadImage(part.mediaId);
-          blocks.push({
-            type: "image",
-            source: { type: "base64", media_type: image.mime, data: image.data },
-          });
+          blocks.push(await imageBlock(part.mediaId));
         }
       }
       push("user", blocks);
@@ -155,11 +169,7 @@ async function toAnthropicMessages(
           const content: AnthropicBlock[] = [];
           if (part.content) content.push({ type: "text", text: part.content });
           for (const imageRef of part.images) {
-            const image = await loadImage(imageRef.mediaId);
-            content.push({
-              type: "image",
-              source: { type: "base64", media_type: image.mime, data: image.data },
-            });
+            content.push(await imageBlock(imageRef.mediaId));
           }
           blocks.push({
             type: "tool_result",
@@ -179,7 +189,7 @@ async function toAnthropicMessages(
       push("user", blocks);
     }
   }
-  return output;
+  return { messages: output, usedFiles: state.usedFiles };
 }
 
 function searchResultsFromBlock(content: unknown): SearchResult[] {
@@ -262,8 +272,14 @@ function buildBody(
 }
 
 export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapter(request) {
-  const messages = await toAnthropicMessages(request.messages, request.loadImage);
-  if (messages.length === 0) {
+  const build = (files: boolean) =>
+    toAnthropicMessages(
+      request.messages,
+      request.loadImage,
+      files ? request.loadFileRef : undefined,
+    );
+  let built = await build(true);
+  if (built.messages.length === 0) {
     throw new Error("There is no message to send to Anthropic.");
   }
 
@@ -273,8 +289,10 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
     "anthropic-version": "2023-06-01",
   };
   if (request.provider.apiKey) headers["x-api-key"] = request.provider.apiKey;
+  // `file_id` image sources need this beta on the Anthropic-compatible API.
+  if (built.usedFiles) headers["anthropic-beta"] = "files-api-2025-04-14";
 
-  const send = async (cache: boolean): Promise<Response> => {
+  const send = async (cache: boolean, messages: AnthropicMessage[]): Promise<Response> => {
     try {
       return await fetch(anthropicEndpoint(request.provider.baseUrl), {
         method: "POST",
@@ -288,7 +306,17 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
     }
   };
 
-  let response = await send(true);
+  let response = await send(true, built.messages);
+  if ((response.status === 400 || response.status === 422) && built.usedFiles) {
+    const bodyText = await response.clone().text().catch(() => "");
+    if (/file|unknown variant|source/i.test(bodyText) && !/cache_control/i.test(bodyText)) {
+      // This endpoint does not take `file_id` image sources; inline the
+      // images again and drop the beta header.
+      built = await build(false);
+      delete headers["anthropic-beta"];
+      response = await send(true, built.messages);
+    }
+  }
   if (response.status === 400) {
     const bodyText = await response.clone().text().catch(() => "");
     if (
@@ -299,7 +327,7 @@ export const anthropicAdapter: ProviderAdapter = async function* anthropicAdapte
       // Anthropic-compatible endpoints may reject the breakpoints or the
       // system block array. Caching is an optimization, not a requirement, so
       // retry once without them.
-      response = await send(false);
+      response = await send(false, built.messages);
     }
   }
   if (!response.ok) throw await responseError(response, request.provider.name);

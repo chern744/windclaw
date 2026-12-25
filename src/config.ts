@@ -355,6 +355,7 @@ export function normalizeProvider(raw: unknown, index: number): ProviderConfig |
   };
   if (apiKey) provider.apiKey = apiKey;
   if (apiKeyEnv) provider.apiKeyEnv = apiKeyEnv;
+  if (record.filesApi === true) provider.filesApi = true;
   if (typeof record.maxTokens === "number" && Number.isFinite(record.maxTokens)) {
     provider.maxTokens = Math.round(clamp(record.maxTokens, 256, 131_072));
   }
